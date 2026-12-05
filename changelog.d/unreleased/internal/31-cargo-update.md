@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** `cargo update` moves the lockfile to the newest compatible releases, including rustls 0.23.48.
