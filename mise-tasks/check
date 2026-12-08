@@ -9,7 +9,6 @@ cargo fmt -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 mise-tasks/vendor-askama-testing --check
-mise-tasks/changelog/test
-mise-tasks/changelog/_default --lint
+mise run changelog --lint
 mise-tasks/versions
 actionlint
