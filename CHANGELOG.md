@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.4
+
+### Internal
+
+- **Cargo dependencies updated.** `cargo update` moves dependencies to their newest releases: `memchr`, `serde_json`, `signal-hook-registry`.
+
 ## 0.7.3
 
 ### Internal
