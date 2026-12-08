@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Format the Rust code"
+set -euo pipefail
+cargo fmt
