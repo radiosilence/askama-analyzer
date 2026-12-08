@@ -4,8 +4,8 @@ The server and the Claude Code plugin ship at one version. A release is a merged
 
 ## How a release goes
 
-1. **Open the release pull request.** Run `just release patch` (or `minor`, `major`, or an exact `X.Y.Z`) at a terminal, or the **Release** workflow from the Actions tab, which does the same with `RELEASE_TOKEN`. `scripts/release.sh` branches `release-vX.Y.Z` from `origin/main` and:
-   - sets every version file to the new version with `scripts/versions.py --set` (the workspace `Cargo.toml` and the plugin's `plugin.json`);
+1. **Open the release pull request.** Run `mise run release patch` (or `minor`, `major`, or an exact `X.Y.Z`) at a terminal, or the **Release** workflow from the Actions tab, which does the same with `RELEASE_TOKEN`. `mise run release` branches `release-vX.Y.Z` from `origin/main` and:
+   - sets every version file to the new version with `mise run versions --set` (the workspace `Cargo.toml` and the plugin's `plugin.json`);
    - refreshes the lockfile's own entries;
    - turns `changelog.d/unreleased` into the release's `CHANGELOG.md` section;
    - commits `release: vX.Y.Z`, pushes, and opens the pull request with that section as its body.

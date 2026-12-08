@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+#MISE description="Vendor askama's test suite into vendor/askama-testing"
+#MISE hide=true
 """Vendor askama's test suite into vendor/askama-testing.
 
 The generator's and the formatter's corpus tests read askama's own test
@@ -13,8 +15,8 @@ that points outside the templates directory on purpose) and any path that
 would leave the target directory are skipped.
 
 Usage:
-    scripts/vendor-askama-testing.py           refresh vendor/askama-testing
-    scripts/vendor-askama-testing.py --check   fail if it differs from the tag
+    mise-tasks/vendor-askama-testing           refresh vendor/askama-testing
+    mise-tasks/vendor-askama-testing --check   fail if it differs from the tag
 
 To move to another release, change TAG and SHA256 together.
 """
@@ -36,7 +38,7 @@ SHA256 = "fb0de206524ec23143d3327022f17969847004ab7426bfccb33df1522e4e5f07"
 URL = f"https://github.com/askama-rs/askama/archive/refs/tags/{TAG}.tar.gz"
 LICENCES = ("LICENSE-MIT", "LICENSE-APACHE")
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "vendor" / "askama-testing"
 
 
@@ -104,7 +106,7 @@ def main() -> None:
                 listing = "\n".join(f"  {name}" for name in changed[:20])
                 sys.exit(
                     f"vendor/askama-testing differs from askama {TAG} in {len(changed)} files:\n{listing}\n"
-                    "Run scripts/vendor-askama-testing.py to refresh it."
+                    "Run mise-tasks/vendor-askama-testing to refresh it."
                 )
             print(f"vendor/askama-testing matches askama {TAG}")
             return

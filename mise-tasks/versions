@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+#MISE description="Fail unless every version file states the one version the repository ships at"
 """Check, or set, the one version the repository ships at.
 
 The server and the Claude Code plugin release together, so every file that
@@ -8,12 +9,12 @@ states a version must state the same one:
 - editors/claude-code/.claude-plugin/plugin.json, the Claude Code plugin's `version`.
 
 The lockfiles' entries for these crates follow the manifests; `cargo update
---workspace` (run by scripts/release.sh) writes them, and `cargo build
+--workspace` (run by mise-tasks/release) writes them, and `cargo build
 --locked` fails when they lag.
 
 Usage:
-    scripts/versions.py            fail unless every file states one version
-    scripts/versions.py --set X.Y.Z  write X.Y.Z into every file
+    mise-tasks/versions            fail unless every file states one version
+    mise-tasks/versions --set X.Y.Z  write X.Y.Z into every file
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
 
@@ -75,7 +76,7 @@ def main() -> None:
     found = versions()
     if len(set(found.values())) != 1:
         listing = "\n".join(f"  {name}: {version}" for name, version in found.items())
-        sys.exit(f"the version files disagree:\n{listing}\nset them together with scripts/versions.py --set X.Y.Z")
+        sys.exit(f"the version files disagree:\n{listing}\nset them together with mise-tasks/versions --set X.Y.Z")
     print(f"every version file states {next(iter(found.values()))}")
 
 

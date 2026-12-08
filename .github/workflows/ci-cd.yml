@@ -31,6 +31,9 @@ permissions:
   contents: read
 
 env:
+  # A task runs with the tools its job installed, never installing the rest
+  # of mise.toml on the way.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
   CARGO_TERM_COLOR: always
 
 # A pull request's newer push cancels its older run; on main, a newer push
@@ -38,7 +41,7 @@ env:
 # group of its own and is never cancelled, and nor is a manual run, which is
 # how a failed release is retried. The group is chosen before any job runs, so
 # it cannot ask `changes`. A push may release when its head commit is titled
-# `release: ` (as `just release` names its pull request) or changes
+# `release: ` (as `mise run release` names its pull request) or changes
 # `Cargo.toml`: the second catches a version bump merged under any other
 # title, at the cost of also keeping a dependency change from being cancelled.
 concurrency:
@@ -90,7 +93,7 @@ jobs:
         run: |
           rust=true changelog=true workflows=true action=true deps=true release=false
           # The workspace version, which every other version file follows
-          # (scripts/versions.py).
+          # (mise-tasks/versions).
           version_of() { sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' | head -1; }
           base=HEAD^1
           if [ "$EVENT" = "push" ]; then
@@ -173,7 +176,7 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
 
   # Formatting, clippy over every target with warnings as errors, and the
-  # tests: what `just check` runs. Each step runs however an earlier one went,
+  # tests: what `mise run check` runs. Each step runs however an earlier one went,
   # so one push reports every failure.
   check:
     name: Check
@@ -204,7 +207,7 @@ jobs:
         run: cargo test --workspace --locked
       - name: Vendored askama test suite is askama's
         if: ${{ !cancelled() }}
-        run: python3 scripts/vendor-askama-testing.py --check
+        run: mise-tasks/vendor-askama-testing --check
 
   # The server and the Claude Code plugin release at one version. Seconds, so
   # every run checks it.
@@ -214,9 +217,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 scripts/versions.py
+      - run: mise-tasks/versions
 
-  # CHANGELOG.md is generated from changelog.d/ (scripts/changelog.py). A pull
+  # CHANGELOG.md is generated from changelog.d/ (mise-tasks/changelog/_default). A pull
   # request adds fragments without regenerating it, so only its fragments and
   # the released versions are checked; one that writes CHANGELOG.md, as a
   # release does, must write exactly what the fragments make.
@@ -230,14 +233,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - run: python3 -m unittest scripts/test_changelog.py
+      - run: mise-tasks/changelog/test
       - env:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" = "pull_request" ] && git diff --name-only HEAD^1 HEAD | grep -qx CHANGELOG.md; then
-            python3 scripts/changelog.py --check
+            mise-tasks/changelog/_default --check
           else
-            python3 scripts/changelog.py --lint
+            mise-tasks/changelog/_default --lint
           fi
 
   actionlint:
