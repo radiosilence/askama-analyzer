@@ -9,7 +9,7 @@ states a version must state the same one:
 - editors/claude-code/.claude-plugin/plugin.json, the Claude Code plugin's `version`.
 
 The lockfiles' entries for these crates follow the manifests; `cargo update
---workspace` (run by mise-tasks/release) writes them, and `cargo build
+--workspace` (run by `mise run release`) writes them, and `cargo build
 --locked` fails when they lag.
 
 Usage:

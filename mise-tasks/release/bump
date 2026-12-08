@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+#MISE description="What moves with the version beyond what the shared release moves"
+#MISE hide=true
+#USAGE arg "<version>" help="The new version"
+#USAGE arg "<current>" help="The version on main"
+set -euo pipefail
+version=$1
+mise run versions --set "$version"
