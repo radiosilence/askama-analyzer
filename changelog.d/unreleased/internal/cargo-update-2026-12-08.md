@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** `cargo update` moves dependencies to their newest releases: `memchr`, `serde_json`, `signal-hook-registry`.
