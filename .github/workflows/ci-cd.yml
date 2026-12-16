@@ -110,7 +110,7 @@ jobs:
           fi
           # Whether this run releases, the one answer every release job reads.
           # A pull request: a release PR (branch `release-v*`, or a version
-          # change), which builds everything and publishes nothing. A push to
+          # change), which runs every check and builds nothing. A push to
           # main: it changes the version (against the commit before, not the
           # diff base) and that version is not out yet, so a push landing while
           # a release runs does not release that version a second time. A
@@ -320,11 +320,10 @@ jobs:
   # the editors that download them (zed-askama's `server_asset`): the tarballs hold
   # `askama-analyzer` at their root, the zips `askama-analyzer.exe`.
   #
-  # Check covers the code on Linux, so only a release, a release pull request
-  # (which builds unsigned, so a broken platform fails before the version
-  # merges rather than half way through publishing) and the schedule (these
-  # runners' only cache, which would otherwise always have expired by the next
-  # release) take these runners. A release signs and notarises the macOS
+  # Never on a pull request: a push to main that changes the code builds every
+  # platform, so one that has broken shows there and is fixed forward before a
+  # release. So does the schedule, which keeps these runners' caches from
+  # expiring. A release also signs and notarises the macOS
   # binaries, so they run from a browser download without clearing
   # quarantine; the notarise action fails when its secrets are missing rather
   # than letting an unsigned binary ship. Started by `changes` rather than
@@ -334,7 +333,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     needs: [changes, make-room]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.release == 'true' || github.event_name == 'schedule') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     strategy:
       # A transient failure on one platform should not cancel the others.
       fail-fast: false
@@ -354,7 +353,7 @@ jobs:
             runner: windows-11-arm
     env:
       TARGET: ${{ matrix.target }}
-      SHIP: ${{ github.event_name != 'pull_request' && needs.changes.outputs.release == 'true' }}
+      SHIP: ${{ needs.changes.outputs.release == 'true' }}
     defaults:
       run:
         shell: bash
@@ -403,9 +402,10 @@ jobs:
           retention-days: 90
 
   # The GitHub Action at the root, run as a workflow uses it, against the
-  # latest release on each runner it supports: fmt passes a formatted template
-  # and fails an unformatted one. Not on a release, whose binary is not out
-  # yet: testing the previous one would stop a release that fixes it.
+  # latest release on each runner it supports, a pull request on Linux alone:
+  # fmt passes a formatted template and fails an unformatted one. Not on a
+  # release, whose binary is not out yet: testing the previous one would stop
+  # a release that fixes it.
   action:
     name: Action (${{ matrix.os }})
     needs: changes
@@ -414,7 +414,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-24.04"]') || fromJSON('["ubuntu-24.04","macos-15","windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

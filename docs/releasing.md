@@ -11,8 +11,8 @@ The server and the Claude Code plugin ship at one version. A release is a merged
    - commits `release: vX.Y.Z`, pushes, and opens the pull request with that section as its body.
 
    It refuses a dirty tree, a version that already has a tag, a version not above `main`'s, and a release branch that already has an open pull request.
-2. **CI checks the release pull request** as it checks any other, and also builds `askama-analyzer` for all six platforms, unsigned, so a platform that no longer builds fails before the version merges.
-3. **Merge it.** The push to `main` changes the workspace version, which `changes` in `ci-cd.yml` reads as a release when `vX.Y.Z` has no GitHub release yet. The run is never cancelled, and it cancels older runs that would hold runners. It builds the six archives again, signing and notarising the macOS binaries.
+2. **CI checks the release pull request** with every check, on Linux. It builds no platform: pushes to `main` build all six, so check that `main`'s last run passed before merging.
+3. **Merge it.** The push to `main` changes the workspace version, which `changes` in `ci-cd.yml` reads as a release when `vX.Y.Z` has no GitHub release yet. The run is never cancelled, and it cancels older runs that would hold runners. It builds the six archives, signing and notarising the macOS binaries.
 4. **The GitHub release** is published once `Checks` and every build have passed: the archives, `SHA256SUMS`, a build provenance attestation per archive, and the changelog section as notes. The Zed extension finds the new server on its next start, since it downloads the latest release.
 
 A release that failed part way is retried by re-running the failed jobs, or by running **CI/CD** on `main` from the Actions tab, which releases whatever version has no GitHub release yet. Every step repeats safely: the release action fills in a release that exists.
