@@ -1,0 +1,1 @@
+- **Pull requests run the checks on Linux and build nothing.** Every platform is built on pushes to main that change the code, and the action is tested on macOS and Windows there.
