@@ -1,4 +1,5 @@
-//! The items in a Rust file that derive `Template`, found with `syn`.
+//! The items in a Rust file that derive `Template`, themselves or through askamastar's `#[view]`,
+//! found with `syn`.
 //!
 //! [`template_items`] parses with proc-macro2, so it runs on the generator thread, which frees
 //! proc-macro2's spans after each job.
@@ -7,12 +8,13 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use proc_macro2::Span;
+use quote::ToTokens as _;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Attribute, Ident, Token};
 
-/// An item deriving `Template`.
+/// An item deriving `Template`, or under `#[view]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateItem {
     /// The item's name, for messages.
@@ -21,11 +23,12 @@ pub struct TemplateItem {
     pub range: Range<usize>,
     /// What the overlay blanks so rust-analyzer does not expand askama's derive a second time:
     /// the `Template` path in `#[derive(...)]` with one comma beside it, and each
-    /// `#[template(...)]` attribute. Byte ranges of the file.
+    /// `#[template(...)]` attribute; or the `#[view(...)]` that expands to both. Byte ranges of
+    /// the file.
     pub blank: Vec<Range<usize>>,
 }
 
-/// Every item deriving `Template` in a Rust file, nested ones included (askama's own tests
+/// Every item with a template in a Rust file, nested ones included (askama's own tests
 /// define template structs inside functions). A file that does not parse is an error, so the
 /// caller can keep what it found before.
 pub fn template_items(text: &str) -> Result<Vec<TemplateItem>, syn::Error> {
@@ -94,6 +97,9 @@ impl Finder {
                     previous_comma = comma;
                 }
             } else if attr.path().is_ident("template") {
+                blank.push(attr.span().byte_range());
+            } else if askama_analyzer_codegen::view_path(attr.meta.to_token_stream()).is_some() {
+                derives = true;
                 blank.push(attr.span().byte_range());
             }
         }
@@ -172,6 +178,19 @@ mod tests {
             "#[derive(Template)]\n#[template(path = \"a.html\", ext = \"html\")]\nstruct A;".len(),
             "offsets are kept"
         );
+    }
+
+    #[test]
+    fn an_item_under_view_is_found_and_the_attribute_blanked() {
+        for attribute in ["#[view(\"a.html\")]", "#[askamastar::view(\"a.html\")]"] {
+            let text = format!("{attribute}\nstruct A;");
+            assert_eq!(template_items(&text).expect("it parses").len(), 1);
+            assert_eq!(blanked(&text).trim(), "struct A;", "{attribute}");
+        }
+        for other in ["#[view]", "#[view(1)]", "#[other::view(\"a.html\")]"] {
+            let items = template_items(&format!("{other}\nstruct A;")).expect("it parses");
+            assert!(items.is_empty(), "{other} is not askamastar's");
+        }
     }
 
     #[test]

@@ -306,7 +306,7 @@ impl Analysis {
             return;
         };
         // Cheap enough to skip most files without parsing them.
-        if !text.contains("Template") {
+        if !text.contains("Template") && !text.contains("view(") {
             self.files.remove(path);
             return;
         }

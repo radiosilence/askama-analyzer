@@ -460,3 +460,29 @@ fn offsets_after_non_ascii_text_count_bytes() {
         .collect();
     assert_eq!(mapped, vec![field..field + 4]);
 }
+
+#[test]
+fn a_view_is_generated_as_the_template_it_expands_to() {
+    let item = r#"#[view("page.html")] struct Page { user: User }"#;
+    let generated = run(
+        item,
+        Memory::with(&[("templates/page.html", "{{ user.name }}")]),
+    );
+    assert_eq!(generated.errors, [], "it generates");
+    assert!(
+        generated.code.contains("askamastar"),
+        "askama is reached through askamastar, which the crate depends on:\n{}",
+        generated.code
+    );
+    let named = generated.map.iter().any(|mapping| {
+        template_range(&mapping.origin, "page.html").is_some_and(|range| range == (8..12))
+    });
+    assert!(named, "`name` maps back to the template");
+}
+
+#[test]
+fn a_view_of_a_missing_template_points_at_its_path() {
+    let item = r#"#[view("missing.html")] struct Page;"#;
+    let generated = run(item, Memory::with(&[]));
+    assert!(!generated.errors.is_empty(), "askama says so");
+}
