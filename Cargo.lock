@@ -85,6 +85,7 @@ dependencies = [
  "mimalloc",
  "parking_lot",
  "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
  "similar",

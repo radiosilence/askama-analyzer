@@ -1,0 +1,1 @@
+- **askamastar's views are templates.** A struct under askamastar's `#[view("page.html")]` gets everything one that derives `Template` does: errors, completion, hover, definitions and renames in its template, and `check` on the command line. Before, its template was taken for one that no struct reads.

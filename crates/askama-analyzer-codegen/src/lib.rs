@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Literal, Spacing, Span, TokenStream, TokenTree};
 
-/// One item deriving `Template`, and where askama would find what it needs.
+/// One item deriving `Template`, or under askamastar's `#[view]`, and where askama would find what it needs.
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
     /// The item's source text: a struct or enum with its attributes, as written in its file.
@@ -127,7 +127,7 @@ fn generate_located(input: Input<'_>, files: Rc<dyn Files>) -> Result<Generated,
         .ok_or_else(|| Error::Lex("the item is empty".to_owned()))?;
     let item_start = marker.span().byte_range().start + 2;
     let item_file = marker.span().file();
-    let item: TokenStream = trees.collect();
+    let item = view_as_template(trees.collect());
 
     let host = Rc::new(Host {
         manifest_dir: input.manifest_dir.to_owned(),
@@ -164,6 +164,49 @@ fn generate_located(input: Input<'_>, files: Rc<dyn Files>) -> Result<Generated,
         errors: printer.errors,
         templates,
     })
+}
+
+/// The item with askamastar's `#[view("page.html")]` as the `#[template]` attribute it expands to.
+/// The path keeps its span, so what askama says of it is still about the item's text.
+///
+/// The blocks askamastar also lists are left out: they add functions that draw a part of the
+/// same template again, and nothing in a template refers to them.
+fn view_as_template(item: TokenStream) -> TokenStream {
+    let mut trees: Vec<TokenTree> = item.into_iter().collect();
+    for at in 1..trees.len() {
+        if !matches!(&trees[at - 1], TokenTree::Punct(hash) if hash.as_char() == '#') {
+            continue;
+        }
+        if let TokenTree::Group(attribute) = &trees[at]
+            && let Some(path) = view_path(attribute.stream())
+        {
+            let template = quote::quote!(
+                template(path = #path, askama = ::askamastar::__private::askama)
+            );
+            trees[at] = Group::new(Delimiter::Bracket, template).into();
+        }
+    }
+    trees.into_iter().collect()
+}
+
+/// The path in `view("page.html")` or `askamastar::view("page.html")`.
+pub fn view_path(attribute: TokenStream) -> Option<Literal> {
+    let mut trees: Vec<TokenTree> = attribute.into_iter().collect();
+    let Some(TokenTree::Group(arguments)) = trees.pop() else {
+        return None;
+    };
+    let name: String = trees.iter().map(ToString::to_string).collect();
+    if !matches!(
+        name.as_str(),
+        "view" | "askamastar::view" | "::askamastar::view"
+    ) {
+        return None;
+    }
+    let mut arguments = arguments.stream().into_iter();
+    match (arguments.next(), arguments.next()) {
+        (Some(TokenTree::Literal(path)), None) if path.to_string().ends_with('"') => Some(path),
+        _ => None,
+    }
 }
 
 /// What askama's own derive macro imports, so the output matches a compiler's token for token.
