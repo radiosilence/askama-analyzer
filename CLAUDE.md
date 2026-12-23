@@ -26,13 +26,13 @@ One workflow, `.github/workflows/ci-cd.yml`, ending in `Checks`, the only requir
 ## Check
 
 - `mise run check`: everything CI checks but the advisory audit.
-- `mise run fast`: the checks that take seconds, which lefthook runs before a push.
+- `mise run fast`: the checks that take seconds, which the hooks in `hk.pkl` also make before a push.
 
 ## Invariants
 
 - **askama's code generation is never reimplemented.** The analyser runs askama's generator, from the `tooling` branch of [radiosilence/askama](https://github.com/radiosilence/askama/compare/v0.16.1...tooling), so what rust-analyzer analyses is what `cargo build` compiles.
 - **The fork's `tooling` branch is askama's release plus the `tooling` feature, and nothing else.** The change is one reviewable diff against the release tag; ARCHITECTURE.md lists what it does and why. A new askama release is merged into the branch, and `askama_derive` and `askama_parser` move here together to the new commit (`rev` in `Cargo.toml`).
-- **Formatting never touches `vendor/`.** `cargo fmt` (never `--all`) in mise-tasks/, CI, lefthook and the agents' push guard; `vendor/askama-testing` is askama's code.
+- **Formatting never touches `vendor/`.** `cargo fmt` (never `--all`) in mise-tasks/, CI, the git hooks and the agents' push guard; `vendor/askama-testing` is askama's code.
 - **Every thread that parses with proc-macro2 frees its source map afterwards** (`proc_macro2::extra::invalidate_current_thread_spans`), since `span-locations` keeps every parsed text for the life of the thread. `askama_analyzer_codegen::generate` does this itself.
 - **Every version file states one version.** The workspace `Cargo.toml` and `editors/claude-code/.claude-plugin/plugin.json` move together through `mise run versions --set`; CI fails when they disagree.
 - **The release archive names are a contract with the editors that download them.** zed-askama's `server_asset` downloads `askama-analyzer-<target>.tar.gz` (or `.zip` on Windows) from this repository's latest release by name; the `build` job in `ci-cd.yml` must produce exactly those.
