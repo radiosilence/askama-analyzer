@@ -87,7 +87,7 @@ The repository is an action that downloads a release, checks it against the rele
 
 ## askamastar
 
-A struct under [askamastar](https://github.com/radiosilence/askamastar)'s `#[view("page.html")]` is a template item like one that derives `Template`, with nothing to configure: the server reads the attribute as the `#[template]` it expands to.
+A struct under [askamastar](https://github.com/radiosilence/askamastar)'s `#[view("page.html")]` is a template item like one that derives `Template`, with nothing to configure and no need for the crate to depend on askama itself: the server reads the attribute as the `#[template]` it expands to.
 
 ## How it is put together
 
