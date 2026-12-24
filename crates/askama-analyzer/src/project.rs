@@ -1,10 +1,10 @@
-//! The Cargo packages that use askama, and their Rust files.
+//! The Cargo packages that use askama, directly or through askamastar, and their Rust files.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-/// A workspace member that depends on askama.
+/// A workspace member that depends on askama or askamastar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
     pub name: String,
@@ -15,8 +15,9 @@ pub struct Package {
     pub source_dirs: Vec<PathBuf>,
 }
 
-/// The members of the Cargo workspace at `root` that depend on askama. Reads the manifests
-/// only (`--no-deps --offline`), so it needs no network and resolves nothing.
+/// The members of the Cargo workspace at `root` that depend on askama, or on askamastar, whose
+/// `#[view]` needs no askama of the crate's own. Reads the manifests only (`--no-deps
+/// --offline`), so it needs no network and resolves nothing.
 pub fn discover(root: &Path) -> anyhow::Result<Vec<Package>> {
     let metadata = cargo_metadata::MetadataCommand::new()
         .current_dir(root)
@@ -29,7 +30,7 @@ pub fn discover(root: &Path) -> anyhow::Result<Vec<Package>> {
         if !package
             .dependencies
             .iter()
-            .any(|dependency| dependency.name == "askama")
+            .any(|dependency| matches!(dependency.name.as_str(), "askama" | "askamastar"))
         {
             continue;
         }
@@ -88,5 +89,35 @@ fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             files.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether a package with this one dependency is found.
+    fn found_with(dependency: &str) -> bool {
+        let root = std::env::temp_dir().join(format!(
+            "askama-analyzer-{}-{dependency}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("src")).expect("the directory is made");
+        std::fs::write(root.join("src/lib.rs"), "").expect("the source is written");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname = \"site\"\n\n[dependencies]\n{dependency} = \"0\"\n"),
+        )
+        .expect("the manifest is written");
+        let packages = discover(&root);
+        std::fs::remove_dir_all(&root).expect("the directory is removed");
+        !packages.expect("the workspace is read").is_empty()
+    }
+
+    #[test]
+    fn a_package_that_depends_on_askamastar_alone_is_found() {
+        assert!(found_with("askama"));
+        assert!(found_with("askamastar"));
+        assert!(!found_with("axum"));
     }
 }
