@@ -572,6 +572,7 @@ pub(super) fn kept_blocks(source: &str, segments: &[Segment], inherited: &Blocks
         Blocks::Named(names) => {
             let mut kept = scan(source, segments, inherited).kept_names;
             kept.extend(names.iter().cloned());
+            kept.extend(super::breaks::blocks_in_kept_elements(source, segments));
             Blocks::Named(kept)
         }
     }

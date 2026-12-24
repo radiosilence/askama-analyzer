@@ -7,14 +7,19 @@
 //!   tags, is the edge of a block or of a flex or grid item, where CSS drops whitespace.
 //!
 //! An element is taken to be a block, or to lay its children out as items, by its name and
-//! by Tailwind's display utilities in its `class`. One whose display is unclear (a class that
-//! is an expression, a display that varies by breakpoint) counts as inline, where nothing is
-//! dropped; one that Tailwind's `whitespace-pre*` or its `style` keeps whitespace in is left
-//! alone, and so are the places `html` leaves as written. A stylesheet's own classes cannot
-//! be seen from here.
+//! by Tailwind's utilities in its `class`. One whose display is unclear (a class that is an
+//! expression, a display that varies by breakpoint or by an `if`) counts as inline, where
+//! nothing is dropped, and so does one that may be hidden or out of the flow, which leaves the
+//! text on its two sides touching. One that Tailwind's `whitespace-pre*` or its `style` keeps
+//! whitespace in is left alone, and so are the places `html` leaves as written.
 //!
-//! Two expressions that touch stay touching, since both may render text.
+//! Three things cannot be seen from here: a stylesheet's own classes, and what an expression
+//! adds to a `class` or among a tag's attributes beyond the display.
+//!
+//! Two expressions that touch stay touching, since both may render text, and an element with
+//! nothing in it stays empty, since `:empty` tells.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use super::html::{SELF_ENDING, VERBATIM, VOID, tag_name};
@@ -25,7 +30,6 @@ const BLOCKS: &[&str] = &[
     "address",
     "article",
     "aside",
-    "base",
     "blockquote",
     "body",
     "br",
@@ -35,7 +39,6 @@ const BLOCKS: &[&str] = &[
     "colgroup",
     "dd",
     "details",
-    "dialog",
     "dir",
     "div",
     "dl",
@@ -58,10 +61,8 @@ const BLOCKS: &[&str] = &[
     "html",
     "legend",
     "li",
-    "link",
     "main",
     "menu",
-    "meta",
     "nav",
     "ol",
     "optgroup",
@@ -77,16 +78,22 @@ const BLOCKS: &[&str] = &[
     "tfoot",
     "th",
     "thead",
-    "title",
     "tr",
     "ul",
+];
+
+/// Elements that have no box of their own, or none until they are opened: what is on their two
+/// sides touches.
+const BOXLESS: &[&str] = &[
+    "area", "base", "datalist", "dialog", "link", "meta", "noembed", "noframes", "noscript",
+    "param", "rp", "script", "slot", "source", "style", "template", "title", "track", "wbr",
 ];
 
 /// Elements that sit in a line of text and hold a block.
 const INLINE_BLOCKS: &[&str] = &["button", "select"];
 
-/// Elements that drop the whitespace between their children.
-const CONTAINERS: &[&str] = &[
+/// Elements that drop the whitespace between their children, whatever the children are.
+const STRUCTURES: &[&str] = &[
     "colgroup", "datalist", "defs", "g", "head", "html", "optgroup", "select", "svg", "symbol",
     "table", "tbody", "tfoot", "thead", "tr",
 ];
@@ -115,7 +122,9 @@ enum Block {
     Macro,
     /// A `let` or `set` with a body, which renders nothing where it stands.
     Let,
-    /// A `block`, `call` or `filter`, whose body or place is decided elsewhere.
+    /// A `call`, whose body renders where the macro puts it.
+    Call,
+    /// A `block` or `filter`, whose body is decided elsewhere.
     Other,
 }
 
@@ -129,6 +138,8 @@ enum Shape {
     Ink,
     /// Renders nothing: a comment, a `let`.
     Clear,
+    /// `break` or `continue`, which leaves the loop's body early.
+    Exit,
     Open(Block),
     /// `else`, `else if` or `when`; `last` for the plain `else` that covers every other case.
     Branch {
@@ -137,10 +148,22 @@ enum Shape {
     Close,
 }
 
+/// What an item is to the element it is a tag of, elements being numbered as they open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Opens(usize),
+    Closes,
+    /// An element with no contents, or not an HTML tag.
+    Alone,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
     range: Range<usize>,
     shape: Shape,
+    role: Role,
+    /// The innermost element the place before the item is in.
+    within: Option<usize>,
     /// The nesting depth of the place before the item, and of the item's own words.
     depth: usize,
     /// Whether the whitespace before the item is kept.
@@ -162,32 +185,42 @@ struct Style {
     outside: bool,
     /// Whitespace at the start and end of its contents is dropped.
     inside: bool,
-    /// Its children are items: whitespace between them is dropped.
-    container: bool,
+    /// Whether, and why, whitespace between its children is dropped.
+    container: Option<Container>,
     /// Whitespace in it is kept.
     kept: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    /// A flex or grid box, whose children are items if they have a box.
+    Items,
+    /// An element that takes no text, such as a table's row.
+    Structure,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
-    Element { name: String, style: Style },
+    Element {
+        id: usize,
+        name: String,
+        style: Style,
+    },
     Block(Block),
 }
 
 /// `source`, indented, with the lines over `width` broken once: each at its shallowest edges,
-/// or at the last space that fits where it has none. `None` when no line can be broken.
+/// or at the last space that fits, over and over, where it has none. `unit` is the width of one
+/// level of indentation. `None` when no line can be broken.
 pub(super) fn break_once(
     source: &str,
     segments: &[Segment],
     kept: &[Range<usize>],
     width: usize,
     tab_width: usize,
+    unit: usize,
 ) -> Option<String> {
-    let columns = |text: &str| -> usize {
-        text.chars()
-            .map(|c| if c == '\t' { tab_width } else { 1 })
-            .sum()
-    };
+    let columns = |text: &str| super::columns(text, tab_width);
     let mut start = 0;
     let mut long = Vec::new();
     for line in source.split('\n') {
@@ -218,12 +251,40 @@ pub(super) fn break_once(
                     .filter(|point| point.edge && point.depth == depth)
                     .map(|point| point.gap.clone()),
             );
-        } else if let Some(point) = here
-            .iter()
-            .rfind(|point| columns(&source[start..point.gap.start]) <= width)
-            .or(here.first())
-        {
-            breaks.push(point.gap.clone());
+        } else {
+            // The column of the place reached, were the line not broken, and what the breaks
+            // before it take off.
+            let mut column = 0;
+            let mut at = start;
+            let mut shift = 0isize;
+            let mut fits: Option<(&Point, usize)> = None;
+            let past = |column: usize, shift: isize| column.saturating_add_signed(shift) > width;
+            let mut wrap = |(point, after): (&Point, usize), shift: &mut isize| {
+                breaks.push(point.gap.clone());
+                *shift = (point.depth * unit) as isize - after as isize;
+            };
+            for point in here {
+                column += columns(&source[at..point.gap.start]);
+                let after = column + columns(&source[point.gap.clone()]);
+                if past(column, shift)
+                    && let Some(last) = fits.take()
+                {
+                    wrap(last, &mut shift);
+                }
+                if past(column, shift) {
+                    wrap((point, after), &mut shift);
+                } else {
+                    fits = Some((point, after));
+                }
+                column = after;
+                at = point.gap.end;
+            }
+            column += columns(&source[at..end]);
+            if past(column, shift)
+                && let Some(last) = fits
+            {
+                wrap(last, &mut shift);
+            }
         }
     }
     if breaks.is_empty() {
@@ -270,6 +331,7 @@ fn points(source: &str, items: &[Item]) -> Vec<Point> {
     let after = beside(items.iter().rev().map(|item| item.shape), true, |index| {
         index < gaps && space(gaps - 1 - index)
     });
+    let hollow = hollow(source, items);
     let mut out = Vec::new();
     for (index, item) in items.iter().enumerate() {
         if item.shape == Shape::Ink
@@ -283,6 +345,9 @@ fn points(source: &str, items: &[Item]) -> Vec<Point> {
         }
         let next = &items[index + 1];
         let gap = gap(index);
+        if next.within.is_some_and(|element| hollow.contains(&element)) {
+            continue;
+        }
         if next.frozen || source[gap.clone()].contains('\n') || !(gap.is_empty() || blank(index)) {
             continue;
         }
@@ -296,6 +361,88 @@ fn points(source: &str, items: &[Item]) -> Vec<Point> {
         }
     }
     out
+}
+
+/// The elements that have nothing in them, or, in a template that styles by `:empty`, may
+/// have. An expression may render nothing.
+fn hollow(source: &str, items: &[Item]) -> HashSet<usize> {
+    struct Frame {
+        element: Option<usize>,
+        /// Whether what has been read of the element, or of the branch, renders something.
+        filled: bool,
+        /// Whether every branch before did.
+        all: bool,
+        covered: bool,
+        /// Inside a `match`, before its first arm.
+        unarmed: bool,
+    }
+    let styled = source.contains("empty:") || source.contains(":empty");
+    let mut hollow = HashSet::new();
+    let mut occupied = HashSet::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    for item in items {
+        if item.shape != Shape::Clear && item.role != Role::Closes {
+            occupied.extend(item.within);
+        }
+        let fills = match item.shape {
+            Shape::Mark { .. } => match item.role {
+                Role::Opens(id) => {
+                    if let Some(outer) = frames.last_mut() {
+                        outer.filled = true;
+                    }
+                    frames.push(Frame {
+                        element: Some(id),
+                        filled: false,
+                        all: true,
+                        covered: true,
+                        unarmed: false,
+                    });
+                    false
+                }
+                Role::Closes => {
+                    if let Some(Frame {
+                        element: Some(id),
+                        filled,
+                        ..
+                    }) = frames.pop()
+                        && (!occupied.contains(&id) || styled && !filled)
+                    {
+                        hollow.insert(id);
+                    }
+                    false
+                }
+                Role::Alone => true,
+            },
+            Shape::Ink => !source[item.range.clone()].starts_with('{'),
+            Shape::Clear | Shape::Exit => false,
+            Shape::Open(block) => {
+                frames.push(Frame {
+                    element: None,
+                    filled: false,
+                    all: matches!(block, Block::If | Block::For | Block::Match),
+                    covered: block == Block::Match,
+                    unarmed: block == Block::Match,
+                });
+                false
+            }
+            Shape::Branch { last } => {
+                if let Some(frame) = frames.last_mut() {
+                    frame.all &= frame.filled || frame.unarmed;
+                    frame.filled = false;
+                    frame.unarmed = false;
+                    frame.covered |= last;
+                }
+                false
+            }
+            Shape::Close => frames
+                .pop()
+                .is_some_and(|frame| frame.covered && frame.all && frame.filled),
+        };
+        if fills && let Some(frame) = frames.last_mut() {
+            frame.filled = true;
+        }
+    }
+    hollow
 }
 
 /// The spaces between the words of a run of text.
@@ -353,6 +500,16 @@ fn beside(
             }
             Shape::Ink => now = Beside::Ink,
             Shape::Clear => {}
+            // What the loop is left with here is what is beside its end.
+            Shape::Exit => {
+                now = Beside::Ink;
+                if let Some(frame) = frames
+                    .iter_mut()
+                    .rfind(|frame| frame.block == Some(Block::For))
+                {
+                    frame.least = Beside::Ink;
+                }
+            }
             Shape::Open(_) | Shape::Close if entering => {
                 let block = blocks[index];
                 frames.push(Frame {
@@ -440,17 +597,23 @@ fn closed_blocks(shapes: &[Shape], reversed: bool) -> Vec<Option<Block>> {
 /// An HTML tag being read.
 struct Reading {
     start: usize,
+    /// `EXPRESSION` and the expression, for a tag named by one.
     name: String,
     closing: bool,
-    /// Its text, with `EXPRESSION` for each expression in it and a space for any other tag.
+    /// Its text, with `EXPRESSION` for each expression in it, and `OPEN`, `BRANCH` and `CLOSE`
+    /// for the tags of its blocks.
     text: String,
     quote: Option<u8>,
     /// How many askama blocks are open inside it.
     depth: usize,
 }
 
-/// Stands for an expression in an attribute's value.
+/// Stands for an expression in a tag.
 const EXPRESSION: char = '\u{1}';
+/// Stand for the start, the branches and the end of a block in a tag.
+const OPEN: char = '\u{2}';
+const BRANCH: char = '\u{3}';
+const CLOSE: char = '\u{4}';
 
 struct Reader<'s> {
     source: &'s str,
@@ -461,64 +624,26 @@ struct Reader<'s> {
     verbatim: Option<String>,
     /// Whether the whitespace before the next item is an element's kept contents.
     freeze: bool,
+    /// How many elements have been opened.
+    elements: usize,
+    /// The blocks opened inside an element that keeps its whitespace.
+    kept_names: HashSet<String>,
 }
 
 /// The template as a sequence of tags and runs of text. `None` when an element or block is
 /// not closed where it was opened, so what surrounds a place cannot be told.
 fn items(source: &str, segments: &[Segment], kept: &[Range<usize>]) -> Option<Vec<Item>> {
-    let mut reader = Reader {
-        source,
-        kept,
-        items: Vec::new(),
-        stack: Vec::new(),
-        verbatim: None,
-        freeze: false,
-    };
-    let mut reading: Option<Reading> = None;
-    let mut comment: Option<usize> = None;
-    for segment in segments {
-        let (kind, range, inner) = match segment {
-            Segment::Verbatim(range) => {
-                reader.text(range.clone(), &mut reading, &mut comment)?;
-                continue;
-            }
-            Segment::Raw(range) => {
-                if reading.is_some() {
-                    return None;
-                }
-                if comment.is_none() && reader.verbatim.is_none() {
-                    reader.push(range.clone(), Shape::Ink, true);
-                }
-                continue;
-            }
-            Segment::Tag { kind, range, inner } => (*kind, range, &source[inner.clone()]),
-        };
-        let word = first_word(inner);
-        if let Some(tag) = &mut reading {
-            tag.text.push(match kind {
-                TagKind::Expression => EXPRESSION,
-                TagKind::Block | TagKind::Comment => ' ',
-            });
-            if kind == TagKind::Block {
-                if block(word, inner).is_some() {
-                    tag.depth += 1;
-                } else if word.starts_with("end") {
-                    tag.depth = tag.depth.checked_sub(1)?;
-                }
-            }
-            continue;
-        }
-        if comment.is_some() || reader.verbatim.is_some() {
-            // A block opened here would have to close here too.
-            continue;
-        }
-        match kind {
-            TagKind::Expression => reader.push(range.clone(), Shape::Ink, false),
-            TagKind::Comment => reader.push(range.clone(), Shape::Clear, false),
-            TagKind::Block => reader.block(range.clone(), word, inner)?,
-        }
-    }
-    (reading.is_none() && comment.is_none()).then_some(reader.items)
+    let mut reader = Reader::new(source, kept);
+    reader.read(segments)?;
+    Some(reader.items)
+}
+
+/// The blocks of `source` opened inside an element whose class or style keeps its whitespace,
+/// as far as the template can be read.
+pub(super) fn blocks_in_kept_elements(source: &str, segments: &[Segment]) -> HashSet<String> {
+    let mut reader = Reader::new(source, &[]);
+    let _ = reader.read(segments);
+    reader.kept_names
 }
 
 /// The block a tag opens.
@@ -528,14 +653,106 @@ fn block(word: &str, inner: &str) -> Option<Block> {
         "for" => Block::For,
         "match" => Block::Match,
         "macro" => Block::Macro,
-        "block" | "call" | "filter" => Block::Other,
+        "call" => Block::Call,
+        "block" | "filter" => Block::Other,
         "let" | "set" if !assigns(inner) => Block::Let,
         _ => return None,
     })
 }
 
-impl Reader<'_> {
+impl<'s> Reader<'s> {
+    fn new(source: &'s str, kept: &'s [Range<usize>]) -> Self {
+        Self {
+            source,
+            kept,
+            items: Vec::new(),
+            stack: Vec::new(),
+            verbatim: None,
+            freeze: false,
+            elements: 0,
+            kept_names: HashSet::new(),
+        }
+    }
+
+    /// Reads the whole template; `None` where an element or block does not close as it opened.
+    fn read(&mut self, segments: &[Segment]) -> Option<()> {
+        let mut reading: Option<Reading> = None;
+        let mut comment: Option<usize> = None;
+        for (index, segment) in segments.iter().enumerate() {
+            let (kind, range, inner) = match segment {
+                Segment::Verbatim(range) => {
+                    let named = matches!(
+                        segments.get(index + 1),
+                        Some(Segment::Tag { kind: TagKind::Expression, range: next, .. })
+                            if next.start == range.end
+                    );
+                    self.text(range.clone(), named, &mut reading, &mut comment)?;
+                    continue;
+                }
+                Segment::Raw(range) => {
+                    if reading.is_some() {
+                        return None;
+                    }
+                    if comment.is_none() && self.verbatim.is_none() {
+                        self.push(range.clone(), Shape::Ink, true);
+                    }
+                    continue;
+                }
+                Segment::Tag { kind, range, inner } => (*kind, range, &self.source[inner.clone()]),
+            };
+            let word = first_word(inner);
+            if let Some(tag) = &mut reading {
+                match kind {
+                    TagKind::Expression
+                        if tag.text.is_empty() && tag.name == EXPRESSION.to_string() =>
+                    {
+                        tag.name.push_str(inner.trim());
+                    }
+                    TagKind::Expression => tag.text.push(EXPRESSION),
+                    TagKind::Comment => {}
+                    TagKind::Block if block(word, inner).is_some() => {
+                        tag.text.push(OPEN);
+                        tag.depth += 1;
+                    }
+                    TagKind::Block if matches!(word, "else" | "elif" | "when") => {
+                        tag.text.push(BRANCH);
+                    }
+                    TagKind::Block if word.starts_with("end") && word != "endwhen" => {
+                        tag.text.push(CLOSE);
+                        tag.depth = tag.depth.checked_sub(1)?;
+                    }
+                    TagKind::Block if matches!(word, "include" | "call") => {
+                        tag.text.push(EXPRESSION)
+                    }
+                    TagKind::Block => {}
+                }
+                continue;
+            }
+            if comment.is_some() || self.verbatim.is_some() {
+                // A block opened here would have to close here too.
+                continue;
+            }
+            match kind {
+                TagKind::Expression => self.push(range.clone(), Shape::Ink, false),
+                TagKind::Comment => self.push(range.clone(), Shape::Clear, false),
+                TagKind::Block => self.block(range.clone(), word, inner)?,
+            }
+        }
+        (reading.is_none() && comment.is_none()).then_some(())
+    }
+
+    /// Whether the place reached is in an element that keeps its whitespace.
+    fn in_kept(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|entry| matches!(entry, Entry::Element { style, .. } if style.kept))
+    }
+
     fn push(&mut self, range: Range<usize>, shape: Shape, frozen: bool) {
+        self.push_as(range, shape, Role::Alone, frozen);
+    }
+
+    fn push_as(&mut self, range: Range<usize>, shape: Shape, role: Role, frozen: bool) {
         let depth = match shape {
             // A `match`'s arms are one level in from it, and their bodies two.
             Shape::Branch { .. } | Shape::Close
@@ -547,17 +764,20 @@ impl Reader<'_> {
         };
         let frozen = frozen
             || std::mem::take(&mut self.freeze)
-            || self
-                .stack
-                .iter()
-                .any(|entry| matches!(entry, Entry::Element { style, .. } if style.kept))
+            || self.in_kept()
             || self
                 .kept
                 .iter()
                 .any(|kept| kept.start <= range.start && range.start <= kept.end);
+        let within = self.stack.iter().rev().find_map(|entry| match entry {
+            Entry::Element { id, .. } => Some(*id),
+            Entry::Block(_) => None,
+        });
         self.items.push(Item {
             range,
             shape,
+            role,
+            within,
             depth,
             frozen,
         });
@@ -565,6 +785,10 @@ impl Reader<'_> {
 
     fn block(&mut self, range: Range<usize>, word: &str, inner: &str) -> Option<()> {
         if let Some(block) = block(word, inner) {
+            if word == "block" && self.in_kept() {
+                let name = first_word(inner.trim_start()[word.len()..].trim_start());
+                self.kept_names.insert(name.to_owned());
+            }
             self.push(range, Shape::Open(block), false);
             self.stack.push(Entry::Block(block));
         } else if matches!(word, "else" | "elif" | "when") {
@@ -590,6 +814,7 @@ impl Reader<'_> {
         } else {
             let shape = match word {
                 "let" | "set" | "decl" | "declare" | "import" | "extends" => Shape::Clear,
+                "break" | "continue" => Shape::Exit,
                 _ => Shape::Ink,
             };
             self.push(range, shape, false);
@@ -597,10 +822,12 @@ impl Reader<'_> {
         Some(())
     }
 
-    /// Reads the HTML in `range`.
+    /// Reads the HTML in `range`, which an expression follows if `named`, so that a `<` at its
+    /// end starts a tag.
     fn text(
         &mut self,
         range: Range<usize>,
+        named: bool,
         reading: &mut Option<Reading>,
         comment: &mut Option<usize>,
     ) -> Option<()> {
@@ -633,6 +860,23 @@ impl Reader<'_> {
                 }
                 tag.text.push(char::from(b));
                 continue;
+            }
+            if named
+                && self.verbatim.is_none()
+                && matches!(bytes[i..range.end], [b'<'] | [b'<', b'/'])
+            {
+                if let Some(run) = run.take() {
+                    self.push(run, Shape::Ink, false);
+                }
+                *reading = Some(Reading {
+                    start: i,
+                    name: EXPRESSION.to_string(),
+                    closing: i + 1 < range.end,
+                    text: String::new(),
+                    quote: None,
+                    depth: 0,
+                });
+                return Some(());
             }
             let closing = b == b'<' && bytes.get(i + 1) == Some(&b'/');
             let name = if b == b'<' {
@@ -692,7 +936,7 @@ impl Reader<'_> {
         }
         let range = tag.start..end;
         if tag.closing {
-            let Some(Entry::Element { name, style }) = self.stack.last() else {
+            let Some(Entry::Element { name, style, .. }) = self.stack.last() else {
                 return None;
             };
             if *name != tag.name {
@@ -702,7 +946,7 @@ impl Reader<'_> {
                 before: style.inside,
                 after: style.outside,
             };
-            self.push(range, shape, false);
+            self.push_as(range, shape, Role::Closes, false);
             self.stack.pop();
             return Some(());
         }
@@ -720,9 +964,9 @@ impl Reader<'_> {
             .stack
             .iter()
             .rev()
-            .take_while(|entry| **entry != Entry::Block(Block::Macro))
+            .take_while(|entry| !matches!(entry, Entry::Block(Block::Macro | Block::Call)))
             .find_map(|entry| match entry {
-                Entry::Element { name, style } => Some((name, style)),
+                Entry::Element { name, style, .. } => Some((name, style)),
                 Entry::Block(_) => None,
             });
         if let Some((name, _)) = parent
@@ -732,22 +976,26 @@ impl Reader<'_> {
             // The end of the one before was left out.
             return None;
         }
-        let in_container = parent.is_some_and(|(_, style)| style.container);
-        let style = style(&tag.name, &tag.text, in_container);
+        let container = parent.and_then(|(_, style)| style.container);
+        let style = style(&tag.name, &attributes(&tag.text), container);
         let empty = VOID.contains(&tag.name.as_str()) || tag.text.ends_with('/');
         let shape = Shape::Mark {
             before: style.outside,
             after: if empty { style.outside } else { style.inside },
         };
-        self.push(range, shape, false);
         if empty {
+            self.push(range, shape, false);
             return Some(());
         }
+        let id = self.elements;
+        self.elements += 1;
+        self.push_as(range, shape, Role::Opens(id), false);
         if VERBATIM.contains(&tag.name.as_str()) {
             self.verbatim = Some(tag.name.clone());
             self.freeze = true;
         }
         self.stack.push(Entry::Element {
+            id,
             name: tag.name,
             style,
         });
@@ -768,104 +1016,154 @@ enum Display {
     Other,
 }
 
-/// How an element is laid out: by its name, the `class` and `style` in the text of its tag,
-/// and whether its parent lays it out as an item.
-fn style(name: &str, tag: &str, item: bool) -> Style {
+/// How an element is laid out: by its name, its `class` and `style`, and how its parent lays
+/// its children out.
+fn style(name: &str, attributes: &[Attribute], parent: Option<Container>) -> Style {
     let mut kept = KEPT.contains(&name);
-    let default = if BLOCKS.contains(&name) {
+    let default = if name.starts_with(EXPRESSION) {
+        Display::Other
+    } else if BLOCKS.contains(&name) {
         Display::Block
     } else if INLINE_BLOCKS.contains(&name) {
         Display::InlineBlock
     } else {
         Display::Inline
     };
+    // Hidden, or out of the flow: what is on its two sides may touch.
+    let mut loose = BOXLESS.contains(&name);
+    // An item does not float.
+    let mut floats = false;
     let mut always: Option<Display> = None;
-    let mut hidden = false;
-    let mut sometimes = Vec::new();
-    for token in attribute(tag, "class")
-        .unwrap_or_default()
-        .split_ascii_whitespace()
-    {
-        let (variants, utility) = match token.rfind(':').filter(|_| !token.ends_with(']')) {
-            Some(colon) => (&token[..colon], &token[colon + 1..]),
-            None => ("", token),
-        };
-        let utility = utility.trim_matches('!');
-        // Utilities for the children: what they set is not looked for on the children.
-        let children = variants.contains('*') || variants.contains('&');
-        let display = match utility {
-            "block" | "flow-root" | "list-item" => Display::Block,
-            "flex" | "grid" => Display::Items,
-            "inline-block" => Display::InlineBlock,
-            "inline-flex" | "inline-grid" => Display::InlineItems,
-            "inline" => Display::Inline,
-            "contents" | "table" | "inline-table" => Display::Other,
-            "hidden" if variants.is_empty() => {
-                hidden = true;
+    let mut displays = Vec::new();
+    for attribute in attributes {
+        match attribute.name.as_str() {
+            "class" => {}
+            "style" => {
+                let value = attribute.value.replace([OPEN, BRANCH, CLOSE], ";");
+                for declaration in value.split(';') {
+                    let property = declaration
+                        .split_once(':')
+                        .map_or(declaration, |(name, _)| name);
+                    kept |= property.contains("white-space");
+                    loose |= property.contains("position");
+                    floats |= property.contains("float");
+                    if property.contains("display") || property.contains(EXPRESSION) {
+                        displays.push(Display::Other);
+                    }
+                }
                 continue;
             }
-            "whitespace-pre"
-            | "whitespace-pre-wrap"
-            | "whitespace-pre-line"
-            | "whitespace-break-spaces" => {
-                kept = true;
+            "type" => {
+                loose |= name == "input"
+                    && (attribute.value.contains("hidden") || attribute.value.contains(EXPRESSION));
                 continue;
             }
-            _ if utility.contains("[white-space:") => {
-                kept = true;
+            // `hidden`, and what sets it or the display from a script.
+            other => {
+                loose |= other == "popover"
+                    || other.starts_with("data-show")
+                    || other.contains("hidden") && other != "aria-hidden";
                 continue;
             }
-            _ if utility.contains("[display:") => Display::Other,
-            _ if utility.starts_with("table-")
-                && !matches!(utility, "table-auto" | "table-fixed") =>
-            {
-                Display::Other
-            }
-            _ => match utility.split_once(EXPRESSION) {
-                // `gap-{{ n }}` cannot be a display; `{{ class }}` can.
-                Some((start, _))
-                    if !start.ends_with('-')
-                        || matches!(start, "whitespace-" | "inline-" | "table-") =>
+        }
+        for token in tokens(attribute) {
+            let text = token.text.as_str();
+            let (variants, utility) = match text.rfind(':').filter(|_| !text.ends_with(']')) {
+                Some(colon) => (&text[..colon], &text[colon + 1..]),
+                None => ("", text),
+            };
+            let utility = utility.trim_matches('!');
+            // Utilities for the children: what they set is not looked for on the children.
+            let children = variants.contains('*') || variants.contains('&');
+            let display = match utility {
+                "block" | "flow-root" | "list-item" => Display::Block,
+                "flex" | "grid" => Display::Items,
+                "inline-block" => Display::InlineBlock,
+                "inline-flex" | "inline-grid" => Display::InlineItems,
+                "inline" => Display::Inline,
+                "contents" | "table" | "inline-table" => Display::Other,
+                "hidden" | "absolute" | "fixed" | "sr-only" => {
+                    loose = true;
+                    kept |= children;
+                    continue;
+                }
+                _ if utility.starts_with("float-") => {
+                    floats |= utility != "float-none";
+                    kept |= children;
+                    continue;
+                }
+                // `whitespace-{{ mode }}` too.
+                "whitespace-" => {
+                    kept = true;
+                    continue;
+                }
+                _ if ["pre", "break-spaces", "\u{1}", "[", "("]
+                    .iter()
+                    .any(|value| {
+                        utility
+                            .strip_prefix("whitespace-")
+                            .is_some_and(|set| set.starts_with(value))
+                    })
+                    || utility.contains("[white-space:") =>
+                {
+                    kept = true;
+                    continue;
+                }
+                _ if utility.contains("[position:") || utility.contains("[float:") => {
+                    loose = true;
+                    continue;
+                }
+                _ if utility.contains("[display:") => Display::Other,
+                _ if utility.starts_with("table-")
+                    && !matches!(utility, "table-auto" | "table-fixed") =>
                 {
                     Display::Other
                 }
-                _ => continue,
-            },
-        };
-        if children {
-            kept = true;
-        } else if variants.is_empty() {
-            always = Some(match always {
-                Some(other) if other != display => Display::Other,
-                _ => display,
-            });
-        } else {
-            sometimes.push(display);
+                _ => match utility.split_once(EXPRESSION) {
+                    // `gap-{{ n }}` cannot be a display; `{{ class }}` can.
+                    Some((start, _))
+                        if !start.ends_with('-') || matches!(start, "inline-" | "table-") =>
+                    {
+                        Display::Other
+                    }
+                    _ => continue,
+                },
+            };
+            if children {
+                kept = true;
+            } else if token.glued {
+                displays.push(Display::Other);
+            } else if token.conditional || !variants.is_empty() {
+                displays.push(display);
+            } else {
+                always = Some(match always {
+                    Some(other) if other != display => Display::Other,
+                    _ => display,
+                });
+            }
         }
     }
-    let inline = attribute(tag, "style").unwrap_or_default();
-    if inline.contains("white-space") {
-        kept = true;
-    }
-    if inline.contains("display") {
-        sometimes.push(Display::Other);
-    }
-    let mut displays = sometimes;
-    if let Some(always) = always {
-        displays.push(always);
-    } else if !hidden || displays.is_empty() {
-        displays.push(default);
-    }
+    displays.push(always.unwrap_or(default));
     let all = |of: &[Display]| displays.iter().all(|display| of.contains(display));
-    // A container makes a block of each child that has a box.
-    let outside =
-        all(&[Display::Block, Display::Items]) || item && !displays.contains(&Display::Other);
-    let container = all(&[Display::Items, Display::InlineItems])
-        || CONTAINERS.contains(&name) && all(&[default]);
+    let known = !displays.contains(&Display::Other);
+    let outside = match parent {
+        Some(Container::Structure) => known,
+        // A box's child that has a box is an item.
+        Some(Container::Items) => known && !loose,
+        None => all(&[Display::Block, Display::Items]) && !loose && !floats,
+    };
+    // What `<details>` holds is in a box of its own, so its display does not reach its children.
+    let container = if name != "details" && all(&[Display::Items, Display::InlineItems]) {
+        Some(Container::Items)
+    } else if STRUCTURES.contains(&name) && all(&[default]) {
+        Some(Container::Structure)
+    } else {
+        None
+    };
     Style {
         outside,
-        inside: outside
-            || container
+        inside: container.is_some()
+            || parent.is_some() && outside
             || all(&[
                 Display::Block,
                 Display::Items,
@@ -877,29 +1175,122 @@ fn style(name: &str, tag: &str, item: bool) -> Style {
     }
 }
 
-/// The value of an attribute in the text of a tag, after its name.
-fn attribute<'t>(tag: &'t str, name: &str) -> Option<&'t str> {
-    let mut rest = tag;
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == EXPRESSION);
-        let end = rest.find(|c: char| c == '=' || c.is_ascii_whitespace())?;
-        let found = rest[..end].eq_ignore_ascii_case(name);
-        rest = rest[end..].trim_start();
-        let Some(value) = rest.strip_prefix('=') else {
+/// An attribute in the text of a tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Attribute {
+    /// Lower-cased.
+    name: String,
+    /// Inside the quotes, if it has any; empty when it has no value.
+    value: String,
+    /// Whether it is in a block, so it may not be there.
+    conditional: bool,
+}
+
+/// The attributes in the text of a tag, after its name.
+fn attributes(tag: &str) -> Vec<Attribute> {
+    let mut out = Vec::new();
+    let mut chars = tag.chars().peekable();
+    let mut depth = 0usize;
+    let mark = |c: char| matches!(c, OPEN | BRANCH | CLOSE);
+    let step = |c: char, depth: usize| match c {
+        OPEN => depth + 1,
+        CLOSE => depth.saturating_sub(1),
+        _ => depth,
+    };
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() || c == EXPRESSION || mark(c) {
+            depth = step(c, depth);
+            chars.next();
             continue;
-        };
-        let value = value.trim_start();
-        let (value, after) = match value.chars().next()? {
-            quote @ ('"' | '\'') => value[1..].split_once(quote)?,
-            _ => value
-                .split_once(|c: char| c.is_ascii_whitespace())
-                .unwrap_or((value, "")),
-        };
-        if found {
-            return Some(value);
         }
-        rest = after;
+        let conditional = depth > 0;
+        let mut name = String::from(c.to_ascii_lowercase());
+        chars.next();
+        while let Some(c) = chars.next_if(|&c| !(c == '=' || c.is_ascii_whitespace() || mark(c))) {
+            name.push(c.to_ascii_lowercase());
+        }
+        while chars.next_if(char::is_ascii_whitespace).is_some() {}
+        let mut value = String::new();
+        if chars.next_if_eq(&'=').is_some() {
+            while chars.next_if(char::is_ascii_whitespace).is_some() {}
+            let quote = chars.next_if(|&c| c == '"' || c == '\'');
+            while let Some(c) = chars.next_if(|&c| match quote {
+                Some(quote) => c != quote,
+                None => !(c.is_ascii_whitespace() || mark(c)),
+            }) {
+                depth = step(c, depth);
+                value.push(c);
+            }
+            if quote.is_some() {
+                chars.next();
+            }
+        }
+        out.push(Attribute {
+            name,
+            value,
+            conditional,
+        });
     }
+    out
+}
+
+/// A word of a `class`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Token {
+    text: String,
+    /// Whether it is in a block, so it may not be there.
+    conditional: bool,
+    /// Whether a block's tag splits it from more of the same word, so it may be another one.
+    glued: bool,
+}
+
+fn tokens(class: &Attribute) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let mut depth = usize::from(class.conditional);
+    // Whether a word is being read, and whether the place touches a word before it.
+    let mut reading = false;
+    let mut touching = false;
+    let mut opened = Vec::new();
+    for c in class.value.chars() {
+        match c {
+            OPEN => {
+                opened.push(touching);
+                depth += 1;
+                reading = false;
+            }
+            BRANCH => {
+                touching = opened.last().copied().unwrap_or_default();
+                reading = false;
+            }
+            CLOSE => {
+                touching |= opened.pop().unwrap_or_default();
+                depth = depth.saturating_sub(1);
+                reading = false;
+            }
+            _ if c.is_ascii_whitespace() => {
+                reading = false;
+                touching = false;
+            }
+            _ => {
+                if !reading {
+                    if touching && let Some(last) = out.last_mut() {
+                        last.glued = true;
+                    }
+                    out.push(Token {
+                        text: String::new(),
+                        conditional: depth > 0,
+                        glued: touching,
+                    });
+                }
+                reading = true;
+                touching = true;
+                if let Some(token) = out.last_mut() {
+                    token.text.push(c);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A line over the width.

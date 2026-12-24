@@ -360,11 +360,22 @@ fn spread(source: &str, syntax: &Syntax<'_>, options: &Options, blocks: &html::B
             &kept,
             options.max_line_width,
             options.tab_width,
+            columns(
+                options.html_indent.as_deref().unwrap_or_default(),
+                options.tab_width,
+            ),
         ) else {
             return text;
         };
         text = indent(&broken, syntax, options, blocks);
     }
+}
+
+/// The width of `text` on a line, a tab taking `tab_width` columns.
+fn columns(text: &str, tab_width: usize) -> usize {
+    text.chars()
+        .map(|c| if c == '\t' { tab_width } else { 1 })
+        .sum()
 }
 
 /// Whether `after` is `before` with nothing but line breaks added: the same characters in the
@@ -424,7 +435,9 @@ fn without_blank_text(debug: &str) -> String {
 
 /// The template's text with each tag replaced by a mark, and the whitespace inside HTML start
 /// tags made canonical: one space between attributes and none before `>`. Breaking a start tag
-/// over lines changes only that whitespace, which is never rendered.
+/// over lines changes only that whitespace, which is never rendered. Whitespace that must stay
+/// as it is, in attributes' values, comments and the elements whose contents are kept, is
+/// replaced by marks of its own, so that a line break there is not taken for one between words.
 fn skeleton(source: &str, syntax: &Syntax<'_>) -> String {
     let mut text = String::with_capacity(source.len());
     for segment in segments(source, syntax) {
@@ -433,47 +446,66 @@ fn skeleton(source: &str, syntax: &Syntax<'_>) -> String {
             Segment::Verbatim(range) | Segment::Raw(range) => text.push_str(&source[range]),
         }
     }
+    fn keep(text: &str, out: &mut String) {
+        out.extend(text.chars().map(|c| match c {
+            '\n' => '\u{2}',
+            ' ' => '\u{3}',
+            '\t' => '\u{4}',
+            c => c,
+        }));
+    }
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_tag = false;
-    let mut quote = None;
-    while let Some(c) = chars.next() {
-        if !in_tag {
-            out.push(c);
-            in_tag = c == '<' && chars.peek().is_some_and(char::is_ascii_alphabetic);
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map_or(rest.len(), |end| end + "-->".len());
+            keep(&rest[..end], &mut out);
+            rest = &rest[end..];
             continue;
         }
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
+        out.push('<');
+        rest = &rest[1..];
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '\u{1}') {
+            continue;
+        }
+        let name = html::tag_name(rest);
+        let mut quote = None;
+        while let Some(c) = rest.chars().next() {
+            rest = &rest[c.len_utf8()..];
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                    keep(c.encode_utf8(&mut [0; 4]), &mut out);
                 }
-                out.push(c);
-            }
-            None if c.is_ascii_whitespace() => {
-                while chars.peek().is_some_and(char::is_ascii_whitespace) {
-                    chars.next();
+                None if c.is_ascii_whitespace() => {
+                    rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    if !(rest.starts_with('>') || rest.starts_with("/>")) {
+                        out.push(' ');
+                    }
                 }
-                let mut ahead = chars.clone();
-                let closes = match ahead.next() {
-                    Some('>') => true,
-                    Some('/') => ahead.next() == Some('>'),
-                    _ => false,
-                };
-                if !closes {
-                    out.push(' ');
+                None => {
+                    out.push(c);
+                    if c == '>' {
+                        break;
+                    }
+                    quote = (c == '"' || c == '\'').then_some(c);
                 }
-            }
-            None => {
-                if c == '"' || c == '\'' {
-                    quote = Some(c);
-                } else if c == '>' {
-                    in_tag = false;
-                }
-                out.push(c);
             }
         }
+        if html::VERBATIM.contains(&name.as_str()) {
+            let end = rest
+                .match_indices("</")
+                .find(|(at, _)| html::tag_name(&rest[at + 2..]) == name)
+                .map_or(rest.len(), |(at, _)| at);
+            keep(&rest[..end], &mut out);
+            rest = &rest[end..];
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -2136,6 +2168,13 @@ mod tests {
             "<p style=\"white-space: pre\">aaaaaaa bbbbbbb cc</p>",
             "{% filter upper %}<p>aaaaaaaaa</p><p>b</p>{% endfilter %}",
             "{% raw %}<p>aaaaaaaaaaaaa</p><p>bbbbb</p>{% endraw %}",
+            "<p class=\"whitespace-{{ mode }}\">aaaaaaa bbbbbbb</p>",
+            "<p class=\"whitespace-{% if x %}pre{% endif %}\">aaaaaaa bbbbbbb</p>",
+            // An element with nothing in it, which `:empty` matches.
+            "<div id=\"toasts\" class=\"empty:hidden p-4\"></div>",
+            "<div id=\"toasts\" class=\"rows and more\">{# none #}</div>",
+            "<div class=\"empty:hidden p-4\">{% if x %}y{% endif %}</div>",
+            "<div class=\"empty:hidden p-4\">{{ message }}</div>",
         ] {
             assert_eq!(html_at(30, source), source);
         }
@@ -2146,6 +2185,132 @@ mod tests {
                 "<div class=\"flex md:block\"><b>aaaaaaa</b><b>bbbbbbb</b></div>"
             ),
             "<div class=\"flex md:block\">\n  <b>aaaaaaa</b><b>bbbbbbb</b>\n</div>"
+        );
+    }
+
+    /// Each has an element between two that touch across it, on some path or some screen.
+    #[test]
+    fn a_line_break_goes_beside_a_block_only_where_it_is_surely_one() {
+        for source in [
+            // Elements that are or may be hidden, or are out of the flow: their neighbours touch.
+            "<b>aaaaaaaaaa</b><div class=\"hidden\">xxx</div><b>b</b>",
+            "<b>aaaaaaaa</b><span class=\"hidden md:block\">x</span><b>b</b>",
+            "<b>aaaaaaaa</b><div class=\"{% if x %}hidden{% endif %}\">x</div><b>b</b>",
+            "<b>aaaaaaaaaa</b><div hidden>xxxxxxxx</div><b>bb</b>",
+            "<b>aaaaaaaaaa</b><dialog>xxxxxxxx</dialog><b>bbb</b>",
+            "<b>aaaaaaaaaa</b><link href=\"a.css\"><b>bbbbbbbb</b>",
+            "<b>aaaaaaaaaa</b><div class=\"absolute\">xx</div><b>b</b>",
+            "<b>aaaaaaaa</b><span class=\"float-right block\">x</span><b>b</b>",
+            // Displays under an `if`, or split by one.
+            "<b>a</b><b class=\"{% if x %}block{% endif %}\">aaaa</b><b>b</b>",
+            "<b>a</b><b {% if x %}class=\"block\"{% endif %}>aaaa</b><b>b</b>",
+            "<b>a</b><b class=\"{% if x %}inline-{% endif %}block block\">a</b><b>b</b>",
+            // Displays an expression may set.
+            "<b>aaaaaaaaaa</b><div style=\"{{ s }}\">xxxxxxxx</div><b>b</b>",
+            "<b>aaaaaaaaaa</b><{{ tag }}>xxxxxxxxxx</{{ tag }}><b>bb</b>",
+        ] {
+            let out = html_at(30, source);
+            assert!(
+                !out.contains("</b>\n") && !out.contains("\n<b"),
+                "{source} breaks beside the element: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_break_goes_between_items_only_where_every_path_has_items() {
+        for (source, expected) in [
+            // A flex box on one path only.
+            (
+                "<div class=\"{% if x %}flex{% endif %}\"><b>aaaa</b><b>bbbb</b></div>",
+                "<div class=\"{% if x %}flex{% endif %}\">\n  <b>aaaa</b><b>bbbb</b>\n</div>",
+            ),
+            (
+                "<div {% if x %}class=\"flex\"{% else %}class=\"block\"{% endif %}><b>a</b><b>b</b></div>",
+                "<div {% if x %}class=\"flex\"{% else %}class=\"block\"{% endif %}>\n  <b>a</b><b>b</b>\n</div>",
+            ),
+            // Children that have no box, or none while hidden.
+            (
+                "<div class=\"flex\">foooooooo<wbr>barrrrrrr</div>",
+                "<div class=\"flex\">\n  foooooooo<wbr>barrrrrrr\n</div>",
+            ),
+            (
+                "<div class=\"flex\">foooo<input type=\"hidden\">bar</div>",
+                "<div class=\"flex\">\n  foooo<input type=\"hidden\">bar\n</div>",
+            ),
+            // The contents of `<details>` are in a block of their own.
+            (
+                "<details class=\"grid\"><b>aaaa</b><b>bbbb</b></details>",
+                "<details class=\"grid\">\n  <b>aaaa</b><b>bbbb</b>\n</details>",
+            ),
+            // A call's body renders where the macro puts it.
+            (
+                "{% macro m() %}<p>{{ caller() }}</p>{% endmacro %}\n<div class=\"flex\">{% call m() %}<b>aaaaa</b><b>bbbbb</b>{% endcall %}</div>",
+                "{% macro m() %}\n  <p>{{ caller() }}</p>\n{% endmacro %}\n<div class=\"flex\">\n  {% call m() %}<b>aaaaa</b><b>bbbbb</b>{% endcall %}\n</div>",
+            ),
+            // A loop left early ends with whatever came before.
+            (
+                "<div>x</div>{% for i in y %}<b>a</b>{% if x %}{% break %}{% endif %}<p>d</p>{% endfor %}<b>c</b>",
+                "<div>x</div>\n{% for i in y %}<b>a</b>{% if x %}{% break %}\n  {% endif %}\n  <p>d</p>\n{% endfor %}<b>c</b>",
+            ),
+        ] {
+            assert_eq!(html_at(30, source), expected);
+        }
+        // Rows of a table take no text, hidden or not.
+        assert_eq!(
+            html_at(
+                30,
+                "<table><tr class=\"hidden\"><td>a</td></tr><tr><td>b</td></tr></table>"
+            ),
+            "<table>\n  <tr class=\"hidden\">\n    <td>a</td>\n  </tr>\n  <tr><td>b</td></tr>\n</table>"
+        );
+    }
+
+    #[test]
+    fn a_tag_named_by_an_expression_keeps_its_attributes_values() {
+        let source =
+            "<{{ tag }} class=\"btn\" title=\"hello big wide world of tooltips\">x</{{ tag }}>";
+        assert_eq!(html_at(30, source), source);
+    }
+
+    #[test]
+    fn a_block_its_parent_renders_where_a_class_keeps_whitespace_is_not_broken() {
+        let base = "<div class=\"whitespace-pre\">{% block b %}{% endblock %}</div>\n<p>{% block c %}{% endblock %}</p>\n";
+        let files = Memory(HashMap::from([(
+            PathBuf::from("/crate/templates/base.html"),
+            base.to_owned(),
+        )]));
+        let options = Options {
+            html_indent: Some("  ".to_owned()),
+            max_line_width: 30,
+            ..Options::default()
+        };
+        let child = |name: &str| {
+            format!(
+                "{{% extends \"base.html\" %}}\n{{% block {name} %}}<div>aaaaaaaaaaaaa</div><div>bbbbbbbb</div>{{% endblock %}}\n"
+            )
+        };
+        let path = Path::new("/crate/templates/page.html");
+        let formatted =
+            |source: &str| format_in(source, path, &files, &Syntax::default(), &options);
+        assert_eq!(formatted(&child("b")), Ok(child("b")));
+        assert_ne!(formatted(&child("c")), Ok(child("c")));
+    }
+
+    #[test]
+    fn a_long_paragraph_is_wrapped_in_one_pass() {
+        let source = format!("<p>{}</p>", "word ".repeat(10_000).trim_end());
+        let start = std::time::Instant::now();
+        let out = html_at(80, &source);
+        assert!(
+            out.lines().all(|line| line.len() <= 80),
+            "a line is too long"
+        );
+        assert!(out.lines().count() > 600);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "wrapping took {:?}",
+            start.elapsed()
         );
     }
 
@@ -2175,6 +2340,20 @@ mod tests {
         assert!(!only_adds_line_breaks("a b", "a  b"));
         assert!(!only_adds_line_breaks("a", "b"));
         assert!(!only_adds_line_breaks("a", "a b"));
+        // Whitespace inside a value, a comment or a script is not between words.
+        let marks = |source: &str| skeleton(source, &Syntax::default());
+        for (before, after) in [
+            ("<p title=\"a b\">", "<p title=\"a\nb\">"),
+            ("<{{ t }} title=\"a b\">", "<{{ t }} title=\"a\nb\">"),
+            ("<!-- a b -->", "<!-- a\nb -->"),
+            ("<pre>a b</pre>", "<pre>a\nb</pre>"),
+        ] {
+            assert!(!only_adds_line_breaks(&marks(before), &marks(after)));
+        }
+        assert!(only_adds_line_breaks(
+            &marks("<script>a<b</script><p>a b</p>"),
+            &marks("<script>a<b</script>\n<p>\na\nb</p>")
+        ));
     }
 
     #[test]
