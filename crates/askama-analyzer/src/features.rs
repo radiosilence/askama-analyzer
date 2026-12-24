@@ -298,9 +298,15 @@ async fn rename_in(
     let Some(asked) = workspace.ask(path, offset) else {
         return Err("Only names that askama turns into Rust can be renamed".to_owned());
     };
-    let Some(mut server) = server(workspace).await else {
+    // Until rust-analyzer has loaded build scripts and macros it misses uses, and a rename that
+    // leaves some behind breaks the code.
+    let Some(session) = workspace.session() else {
         return Err("rust-analyzer is not ready to rename yet".to_owned());
     };
+    if !session.ready(READY).await {
+        return Err("rust-analyzer is not ready to rename yet".to_owned());
+    }
+    let mut server = session.server();
     let Some(edit) = server
         .rename(RenameParams {
             text_document_position: position_params(&asked),
