@@ -23,16 +23,16 @@ use std::ops::Range;
 
 use super::{Segment, TagKind, first_word};
 
-const VOID: &[&str] = &[
+pub(super) const VOID: &[&str] = &[
     "area", "base", "br", "col", "command", "embed", "hr", "img", "input", "keygen", "link",
     "meta", "param", "source", "track", "wbr",
 ];
 
 /// Elements whose contents keep their whitespace (or are not HTML at all).
-const VERBATIM: &[&str] = &["pre", "textarea", "script", "style", "xmp", "listing"];
+pub(super) const VERBATIM: &[&str] = &["pre", "textarea", "script", "style", "xmp", "listing"];
 
 /// Elements an author may leave unclosed, closed by the next one of the same name.
-const SELF_ENDING: &[&str] = &["li", "option", "tr", "td", "th", "dt", "dd", "p"];
+pub(super) const SELF_ENDING: &[&str] = &["li", "option", "tr", "td", "th", "dt", "dd", "p"];
 
 /// An askama tag with a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,7 +391,7 @@ impl Indenter<'_> {
 }
 
 /// The lower-cased element name at the start of `text`.
-fn tag_name(text: &str) -> String {
+pub(super) fn tag_name(text: &str) -> String {
     let end = text
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '_' | '.')))
         .unwrap_or(text.len());

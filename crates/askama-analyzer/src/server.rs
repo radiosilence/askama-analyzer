@@ -79,6 +79,7 @@ pub async fn run() -> anyhow::Result<ExitCode> {
             roots: Vec::new(),
             config: Config::default(),
             max_width: crate::format::Options::default().max_width,
+            max_line_width: crate::format::Options::default().max_line_width,
             indent_html: true,
             queries,
             inbox: Some(inbox),
@@ -105,6 +106,9 @@ struct State {
     config: Config,
     /// The formatter's line width: the initialization option `format.maxWidth`.
     max_width: usize,
+    /// The width past which an HTML template's lines are broken between elements: the
+    /// initialization option `format.maxLineWidth`.
+    max_line_width: usize,
     /// Whether HTML templates are re-indented: the initialization option `format.indentHtml`.
     indent_html: bool,
     queries: mpsc::Sender<Query>,
@@ -313,7 +317,12 @@ fn format_document(state: &State, uri: &Url) -> Option<Vec<lsp_types::TextEdit>>
     if doc.language != ASKAMA_LANGUAGE {
         return None;
     }
-    let options = crate::format::options_for(&path, state.max_width, state.indent_html);
+    let options = crate::format::options_for(
+        &path,
+        state.max_width,
+        state.max_line_width,
+        state.indent_html,
+    );
     let syntax = askama_parser::Syntax::default();
     let formatted = match crate::format::format_in(&doc.text, &path, &files, &syntax, &options) {
         Ok(formatted) => formatted,
@@ -349,6 +358,15 @@ fn initialize(state: &mut State, params: &InitializeParams) -> InitializeResult 
         .and_then(|width| usize::try_from(width).ok())
     {
         state.max_width = max_width;
+    }
+    if let Some(max_line_width) = params
+        .initialization_options
+        .as_ref()
+        .and_then(|options| options.pointer("/format/maxLineWidth"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|width| usize::try_from(width).ok())
+    {
+        state.max_line_width = max_line_width;
     }
     if let Some(indent_html) = params
         .initialization_options
