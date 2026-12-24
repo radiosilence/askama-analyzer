@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::iter;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -534,7 +535,14 @@ async fn lane(
                 let Some(query) = query else { return };
                 // The request is about the documents as they are now.
                 shared.take(&mut docs, &mut changed);
-                if !changed.is_empty() {
+                // Asking about a template wakes a rust-analyzer that stopped while idle;
+                // nothing else would until a document changed.
+                let asleep = query.uri().to_file_path().is_ok_and(|path| {
+                    workspaces
+                        .iter()
+                        .any(|workspace| workspace.wants_start(&config, iter::once(path.as_path())))
+                });
+                if asleep || !changed.is_empty() {
                     refresh(&client, &mut workspaces, &docs, &changed, &config, &shared, encoding, &mut published).await;
                     changed.clear();
                 }
@@ -587,10 +595,13 @@ async fn refresh(
         if let Err(err) = workspace.analysis.apply(changed).await {
             tracing::warn!("{err:#}");
         }
+        if !changed.is_empty() {
+            workspace.forget_kept();
+        }
         if changed.iter().any(|path| path.ends_with("Cargo.toml")) {
             workspace.reset_failure();
         }
-        if workspace.wants_rust(docs.keys().map(PathBuf::as_path))
+        if workspace.wants_start(config, docs.keys().map(PathBuf::as_path))
             && let Some(message) = workspace.start(config, &shared.wake).await
         {
             warn(client, message);

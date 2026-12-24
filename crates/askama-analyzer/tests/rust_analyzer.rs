@@ -5,10 +5,14 @@
 //! it skipped. Run them with
 //! `ASKAMA_ANALYZER_RUST_ANALYZER="$(rustup which rust-analyzer)" cargo test -p askama-analyzer --test rust_analyzer`.
 
+use std::iter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use askama_analyzer::check;
 use askama_analyzer::features::{self, Query};
+use askama_analyzer::ra::{Config, IDLE};
 use askama_analyzer::text::{Encoding, Lines};
 use askama_analyzer::workspace::Workspace;
 use lsp_types::{
@@ -297,7 +301,7 @@ async fn rename_at(
     needle: &str,
     into: usize,
     new_name: &str,
-) -> Option<WorkspaceEdit> {
+) -> Result<Option<WorkspaceEdit>, String> {
     let (uri, position) = after(&fixture().join("templates/shop.html"), needle, into);
     let (reply, answer) = oneshot::channel();
     features::answer(
@@ -315,10 +319,7 @@ async fn rename_at(
         ),
     )
     .await;
-    answer
-        .await
-        .expect("the lane answers")
-        .expect("the lane does not refuse")
+    answer.await.expect("the lane answers")
 }
 
 #[tokio::test]
@@ -375,6 +376,7 @@ async fn renaming_a_field_in_a_template_renames_it_in_rust_and_the_template() {
     let mut workspaces = vec![shop(rust_analyzer).await];
     let edit = rename_at(&mut workspaces, "product.", 1, "title")
         .await
+        .expect("the rename is not refused")
         .expect("the rename has an edit");
     let replaced = replaced(&edit);
     let lib = fixture().join("src/lib.rs");
@@ -397,6 +399,7 @@ async fn renaming_a_segment_of_a_called_path_renames_that_item() {
     let mut workspaces = vec![shop(rust_analyzer).await];
     let edit = rename_at(&mut workspaces, "Button::", 1, "main")
         .await
+        .expect("the rename is not refused")
         .expect("the rename has an edit");
     let replaced = replaced(&edit);
     let lib = fixture().join("src/lib.rs");
@@ -408,5 +411,72 @@ async fn renaming_a_segment_of_a_called_path_renames_that_item() {
     assert!(
         replaced.contains(&(shop, "primary".to_owned())),
         "the call is not renamed in shop.html: {replaced:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rust_analyzer_stopped_while_idle_is_wanted_again_and_answers_once_restarted() {
+    let Some(rust_analyzer) = rust_analyzer() else {
+        return;
+    };
+    let config = Config {
+        path: Some(rust_analyzer.clone()),
+        ..Config::default()
+    };
+    let template = fixture().join("templates/shop.html");
+    let mut workspaces = vec![shop(rust_analyzer).await];
+    assert!(
+        !workspaces[0].wants_start(&config, iter::once(template.as_path())),
+        "a running rust-analyzer is started twice"
+    );
+
+    let problems = workspaces[0].problems();
+    let broken = fixture().join("templates/broken.html");
+    assert!(problems.contains_key(&broken), "broken.html has no problem");
+    workspaces[0].stop_if_idle(tokio::time::Instant::now() + IDLE);
+    assert_eq!(hover_at(&mut workspaces, "kit::", 1).await, None);
+    assert!(
+        workspaces[0].wants_start(&config, iter::once(template.as_path())),
+        "a request about a template does not wake rust-analyzer"
+    );
+
+    let failure = workspaces[0].start(&config, &Arc::default()).await;
+    assert_eq!(failure, None);
+    workspaces[0].sync();
+    assert_eq!(
+        workspaces[0].problems(),
+        problems,
+        "the errors shown change while rust-analyzer loads again"
+    );
+    let renamed = rename_at(&mut workspaces, "product.", 1, "title").await;
+    assert!(
+        renamed.is_err()
+            || workspaces[0]
+                .session()
+                .is_some_and(|session| session.is_ready()),
+        "a name is renamed before rust-analyzer has loaded"
+    );
+    let mut shown = None;
+    for _ in 0..20 {
+        shown = hover_at(&mut workspaces, "kit::", 1).await;
+        if shown.is_some() {
+            break;
+        }
+    }
+    assert!(
+        shown.is_some_and(|shown| shown.contains("A button in the shop's style")),
+        "hover does not answer after the restart"
+    );
+
+    let session = workspaces[0].session().expect("rust-analyzer runs");
+    assert!(session.ready(Duration::from_secs(60)).await);
+    workspaces[0].pull_stale().await;
+    assert_eq!(workspaces[0].problems(), problems);
+
+    workspaces[0].stop_if_idle(tokio::time::Instant::now() + IDLE);
+    workspaces[0].forget_kept();
+    assert!(
+        !workspaces[0].problems().contains_key(&broken),
+        "an error outlives the change that may have fixed it"
     );
 }
