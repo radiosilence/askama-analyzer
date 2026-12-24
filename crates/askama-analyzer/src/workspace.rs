@@ -53,6 +53,9 @@ pub struct Workspace {
     /// Overlays whose diagnostics rust-analyzer has not been asked for since they changed.
     /// rust-analyzer computes them only when asked.
     stale: BTreeSet<PathBuf>,
+    /// The problems known when rust-analyzer stopped while idle. They hold until the one that
+    /// replaces it has checked the workspace, or a file changes.
+    kept: BTreeMap<PathBuf, BTreeSet<Problem>>,
     /// Whether the client has been told rust-analyzer is loading, and not yet that it is done.
     announced: bool,
 }
@@ -65,6 +68,7 @@ impl Workspace {
             rust: Rust::Idle,
             sent: BTreeMap::new(),
             stale: BTreeSet::new(),
+            kept: BTreeMap::new(),
             announced: false,
         }
     }
@@ -95,6 +99,7 @@ impl Workspace {
             }
             Err(err) => {
                 self.rust = Rust::Failed;
+                self.kept.clear();
                 Some(format!(
                     "askama-analyzer could not start rust-analyzer: {err:#}. Templates get askama's own errors only."
                 ))
@@ -108,6 +113,7 @@ impl Workspace {
             && now.duration_since(session.last_used) >= crate::ra::IDLE
         {
             tracing::info!(root = %self.analysis.root().display(), "rust-analyzer stopped while idle");
+            self.kept = self.problems();
             self.rust = Rust::Idle;
             self.sent.clear();
         }
@@ -132,6 +138,12 @@ impl Workspace {
             self.announced = loading;
             loading
         })
+    }
+
+    /// Drops the problems kept from a rust-analyzer that stopped: a file has changed, so they
+    /// may be fixed or have moved.
+    pub fn forget_kept(&mut self) {
+        self.kept.clear();
     }
 
     pub fn reset_failure(&mut self) {
@@ -204,11 +216,18 @@ impl Workspace {
             let count = session.pull(&path).await.map(|items| items.len());
             tracing::debug!(path = %path.display(), ?count, "pulled rust-analyzer's diagnostics");
         }
+        self.kept.clear();
     }
 
     /// askama's errors, and rust-analyzer's errors in generated code, by template.
     pub fn problems(&self) -> BTreeMap<PathBuf, BTreeSet<Problem>> {
         let mut problems = self.analysis.problems();
+        for (path, list) in &self.kept {
+            problems
+                .entry(path.clone())
+                .or_default()
+                .extend(list.iter().cloned());
+        }
         let Rust::Running(session) = &self.rust else {
             return problems;
         };

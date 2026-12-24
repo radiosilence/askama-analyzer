@@ -577,6 +577,9 @@ async fn refresh(
         if let Err(err) = workspace.analysis.apply(changed).await {
             tracing::warn!("{err:#}");
         }
+        if !changed.is_empty() {
+            workspace.forget_kept();
+        }
         if changed.iter().any(|path| path.ends_with("Cargo.toml")) {
             workspace.reset_failure();
         }
