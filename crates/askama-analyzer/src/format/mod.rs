@@ -2170,6 +2170,10 @@ mod tests {
             "{% raw %}<p>aaaaaaaaaaaaa</p><p>bbbbb</p>{% endraw %}",
             "<p class=\"whitespace-{{ mode }}\">aaaaaaa bbbbbbb</p>",
             "<p class=\"whitespace-{% if x %}pre{% endif %}\">aaaaaaa bbbbbbb</p>",
+            // Where a line break renders as nothing, and the space it replaces as one.
+            "<b>aaaaaaaaaaaaaaa</b><wbr> <b>bbbbbbbbbbbb</b>",
+            "<b>aaaaaaaaaaaaaaaaaaaa&#8203; bbbbbbbbbbb</b>",
+            "<b>全部全部全部全部 全部全部全部全部全部全部全部</b>",
             // An element with nothing in it, which `:empty` matches.
             "<div id=\"toasts\" class=\"empty:hidden p-4\"></div>",
             "<div id=\"toasts\" class=\"rows and more\">{# none #}</div>",

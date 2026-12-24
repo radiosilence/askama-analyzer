@@ -352,7 +352,14 @@ fn points(source: &str, items: &[Item]) -> Vec<Point> {
             continue;
         }
         let beside = before[index].max(after[gaps - 1 - index]);
-        if beside > Beside::Ink || !gap.is_empty() || trimmed(index) {
+        // Trimmed whitespace never renders; the rest is a space the line break stands for.
+        let swallowed = beside < Beside::Edge
+            && !trimmed(index)
+            && swallows(
+                nearest_text(source, items[..=index].iter().rev()),
+                nearest_text(source, items[index + 1..].iter()),
+            );
+        if !swallowed && (beside > Beside::Ink || !gap.is_empty() || trimmed(index)) {
             out.push(Point {
                 gap,
                 depth: next.depth,
@@ -361,6 +368,43 @@ fn points(source: &str, items: &[Item]) -> Vec<Point> {
         }
     }
     out
+}
+
+/// The text nearest a place, in the first of `items` that is not only a tag around it; empty
+/// when that is an expression.
+fn nearest_text<'s, 'i>(source: &'s str, mut items: impl Iterator<Item = &'i Item>) -> &'s str {
+    items
+        .find_map(|item| {
+            let text = &source[item.range.clone()];
+            match item.shape {
+                Shape::Ink if text.starts_with('{') => Some(""),
+                Shape::Ink => Some(text),
+                Shape::Mark { .. } if tag_name(&text[1..]) == "wbr" => Some("\u{200b}"),
+                _ => None,
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a line break between `before` and `after` renders as nothing where a space would
+/// render as one: beside a zero-width space, which `<wbr>` is, and between two characters of
+/// a script written without spaces.
+fn swallows(before: &str, after: &str) -> bool {
+    const ZERO_WIDTH: &[&str] = &[
+        "\u{200b}",
+        "&#8203;",
+        "&#x200b;",
+        "&#x200B;",
+        "&ZeroWidthSpace;",
+    ];
+    let unspaced = |c: char| {
+        matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}'
+            | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
+    };
+    ZERO_WIDTH
+        .iter()
+        .any(|space| before.ends_with(space) || after.starts_with(space))
+        || before.ends_with(unspaced) && after.starts_with(unspaced)
 }
 
 /// The elements that have nothing in them, or, in a template that styles by `:empty`, may
@@ -455,7 +499,11 @@ fn words(source: &str, item: &Item, out: &mut Vec<Point>) {
             i += 1;
         }
         let whole = |at: Option<&u8>| at.is_some_and(|b| !b.is_ascii_whitespace());
-        if i > start && whole(bytes.get(i)) && whole(start.checked_sub(1).map(|at| &bytes[at])) {
+        if i > start
+            && whole(bytes.get(i))
+            && whole(start.checked_sub(1).map(|at| &bytes[at]))
+            && !swallows(&source[item.range.start..start], &source[i..item.range.end])
+        {
             out.push(Point {
                 gap: start..i,
                 depth: item.depth,
