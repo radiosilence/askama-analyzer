@@ -42,9 +42,13 @@ enum Command {
         /// annotation holding the formatted text, instead of listing the templates.
         #[arg(long, requires = "check")]
         annotate: bool,
-        /// The width lines are kept to.
+        /// The width tags are kept to.
         #[arg(long, default_value_t = 100)]
         max_width: usize,
+        /// The width past which an HTML template's lines are broken between elements, where
+        /// the line break does not render.
+        #[arg(long, default_value_t = 160)]
+        max_line_width: usize,
         /// Leave the indentation outside tags as written in HTML templates.
         #[arg(long)]
         no_indent_html: bool,
@@ -97,9 +101,17 @@ fn main() -> ExitCode {
             check,
             annotate,
             max_width,
+            max_line_width,
             no_indent_html,
             paths,
-        } => askama_analyzer::format::run(check, annotate, &paths, max_width, !no_indent_html),
+        } => askama_analyzer::format::run(
+            check,
+            annotate,
+            &paths,
+            max_width,
+            max_line_width,
+            !no_indent_html,
+        ),
         Command::Completions { .. } => unreachable!("handled before the runtime starts"),
     };
     match result {

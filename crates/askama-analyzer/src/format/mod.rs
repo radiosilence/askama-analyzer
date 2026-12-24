@@ -9,15 +9,18 @@
 //!
 //! HTML templates are also re-indented by nesting depth (see `html`), which only ever changes
 //! the amount of leading whitespace on a line, which HTML renders the same whatever its amount,
-//! except where another file renders this one's text with its whitespace kept.
+//! except where another file renders this one's text with its whitespace kept; and their long
+//! lines are broken between elements where a line break does not render (see `breaks`).
 //!
 //! The formatter checks its own work. An expression it lays out must parse back to the same
 //! `askama_parser` tree, or its tag keeps its tokens' order and line breaks. Indentation must
 //! leave every line the same once its leading whitespace is stripped, and the tree the same
 //! once template text is set aside. The result must parse to the same tree as the indented
-//! template, spans aside, and formatting it again must change nothing. Otherwise it refuses and
-//! says where.
+//! template, spans and text that is only whitespace aside, its text must differ by added line
+//! breaks alone, and formatting it again must change nothing. Otherwise it refuses and says
+//! where.
 
+mod breaks;
 mod html;
 mod layout;
 
@@ -33,8 +36,11 @@ use askama_parser::{Ast, Syntax};
 /// How a template is formatted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// The width lines are kept to, as rustfmt's `max_width`.
+    /// The width the tags on a line are kept to, as rustfmt's `max_width`.
     pub max_width: usize,
+    /// In an HTML template that is indented, the width past which a line is broken between its
+    /// elements, tags and words.
+    pub max_line_width: usize,
     /// For an HTML template, the text one level of nesting is indented by; `None` leaves the
     /// indentation outside tags as written.
     pub html_indent: Option<String>,
@@ -46,6 +52,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             max_width: 100,
+            max_line_width: 160,
             html_indent: None,
             tab_width: 4,
         }
@@ -71,7 +78,12 @@ pub fn is_html(path: &Path) -> bool {
 /// level of HTML indentation is `indent_style` and `indent_size` (2 spaces when unset), and
 /// `tab_width` (4 when unset) measures tabs. The editor and `fmt` both read it, so they agree.
 /// `indent_html: false` leaves indentation outside tags as written.
-pub fn options_for(path: &Path, max_width: usize, indent_html: bool) -> Options {
+pub fn options_for(
+    path: &Path,
+    max_width: usize,
+    max_line_width: usize,
+    indent_html: bool,
+) -> Options {
     use ec4rs::property::{IndentSize, IndentStyle, TabWidth};
     let mut properties = ec4rs::properties_of(path).unwrap_or_else(|_| ec4rs::Properties::new());
     properties.use_fallbacks();
@@ -90,6 +102,7 @@ pub fn options_for(path: &Path, max_width: usize, indent_html: bool) -> Options 
     };
     Options {
         max_width,
+        max_line_width,
         html_indent: (indent_html && is_html(path)).then_some(unit),
         tab_width,
     }
@@ -257,13 +270,23 @@ fn format_with(
         }
         base
     };
-    let mut formatted = format_once(&indented, syntax, options, blocks);
+    let mut formatted = format_once(
+        &spread(&indented, syntax, options, blocks),
+        syntax,
+        options,
+        blocks,
+    );
     // A line broken in one pass is measured as broken in the next, so a pass may break what
     // the one before did not; a few passes settle it.
     let mut second = String::new();
     for _ in 0..4 {
         second = format_once(
-            &indent(&formatted, syntax, options, blocks),
+            &spread(
+                &indent(&formatted, syntax, options, blocks),
+                syntax,
+                options,
+                blocks,
+            ),
             syntax,
             options,
             blocks,
@@ -273,12 +296,14 @@ fn format_with(
         }
         std::mem::swap(&mut formatted, &mut second);
     }
-    let lit = |tree: &str| blank_strings_after(tree, "Lit(Lit { ", 3);
+    let lit = |tree: &str| blank_strings_after(&without_blank_text(tree), "Lit(Lit { ", 3);
     let same_tree = tree(&formatted, syntax).map(|tree| lit(&tree)) == Ok(lit(&base));
-    if same_tree
-        && skeleton(&formatted, syntax) == skeleton(&indented, syntax)
-        && second == formatted
-    {
+    let (before, after) = (skeleton(&indented, syntax), skeleton(&formatted, syntax));
+    let same_text = match options.html_indent {
+        Some(_) => only_adds_line_breaks(&before, &after),
+        None => before == after,
+    };
+    if same_tree && same_text && second == formatted {
         return Ok(formatted);
     }
     // Find the first tag that, formatted on its own, changes the tree.
@@ -314,9 +339,105 @@ fn format_with(
     Err(unsafe_at_line(source, line))
 }
 
+/// `source`, indented, with its lines longer than `max_line_width` broken between elements,
+/// tags and words, and indented again. Lines are measured with each tag laid out on one line,
+/// so where they break does not depend on how the tags in them were broken before.
+fn spread(source: &str, syntax: &Syntax<'_>, options: &Options, blocks: &html::Blocks) -> String {
+    if options.html_indent.is_none() {
+        return source.to_owned();
+    }
+    let flat = Options {
+        max_width: usize::MAX,
+        ..options.clone()
+    };
+    let mut text = format_once(source, syntax, &flat, blocks);
+    loop {
+        let segments = segments(&text, syntax);
+        let kept = html::kept_bodies(&text, &segments, blocks);
+        let Some(broken) = breaks::break_once(
+            &text,
+            &segments,
+            &kept,
+            options.max_line_width,
+            options.tab_width,
+            columns(
+                options.html_indent.as_deref().unwrap_or_default(),
+                options.tab_width,
+            ),
+        ) else {
+            return text;
+        };
+        text = indent(&broken, syntax, options, blocks);
+    }
+}
+
+/// The width of `text` on a line, a tab taking `tab_width` columns.
+fn columns(text: &str, tab_width: usize) -> usize {
+    text.chars()
+        .map(|c| if c == '\t' { tab_width } else { 1 })
+        .sum()
+}
+
+/// Whether `after` is `before` with nothing but line breaks added: the same characters in the
+/// same order, with whitespace everywhere there was some, and new or different whitespace only
+/// where it holds a line break.
+fn only_adds_line_breaks(before: &str, after: &str) -> bool {
+    fn split(text: &str) -> (&str, &str) {
+        text.split_at(text.len() - text.trim_start_matches([' ', '\t', '\r', '\n']).len())
+    }
+    let (mut before, mut after) = (before, after);
+    loop {
+        let (old, before_rest) = split(before);
+        let (new, after_rest) = split(after);
+        if old != new && !new.contains('\n') {
+            return false;
+        }
+        let (mut old, mut new) = (before_rest.chars(), after_rest.chars());
+        match (old.next(), new.next()) {
+            (None, None) => return true,
+            (a, b) if a != b => return false,
+            _ => (before, after) = (old.as_str(), new.as_str()),
+        }
+    }
+}
+
+/// `debug`, a tree, without its nodes of text that is only whitespace: a line break between
+/// two tags that touched adds one.
+fn without_blank_text(debug: &str) -> String {
+    const NODE: &str = "Lit(Lit { lws: \"";
+    const BLANK: &str = ", val: \"\", rws: \"\" })";
+    let mut out = String::with_capacity(debug.len());
+    let mut rest = debug;
+    while let Some(start) = rest.find(NODE) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        // Leading whitespace is escaped, and holds no quote.
+        let after = rest[NODE.len()..]
+            .split_once('"')
+            .and_then(|(_, after)| after.strip_prefix(BLANK));
+        match after {
+            Some(after) => match after.strip_prefix(", ") {
+                Some(after) => rest = after,
+                None => {
+                    out.truncate(out.strip_suffix(", ").map_or(out.len(), str::len));
+                    rest = after;
+                }
+            },
+            None => {
+                out.push_str(NODE);
+                rest = &rest[NODE.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The template's text with each tag replaced by a mark, and the whitespace inside HTML start
 /// tags made canonical: one space between attributes and none before `>`. Breaking a start tag
-/// over lines changes only that whitespace, which is never rendered.
+/// over lines changes only that whitespace, which is never rendered. Whitespace that must stay
+/// as it is, in attributes' values, comments and the elements whose contents are kept, is
+/// replaced by marks of its own, so that a line break there is not taken for one between words.
 fn skeleton(source: &str, syntax: &Syntax<'_>) -> String {
     let mut text = String::with_capacity(source.len());
     for segment in segments(source, syntax) {
@@ -325,47 +446,66 @@ fn skeleton(source: &str, syntax: &Syntax<'_>) -> String {
             Segment::Verbatim(range) | Segment::Raw(range) => text.push_str(&source[range]),
         }
     }
+    fn keep(text: &str, out: &mut String) {
+        out.extend(text.chars().map(|c| match c {
+            '\n' => '\u{2}',
+            ' ' => '\u{3}',
+            '\t' => '\u{4}',
+            c => c,
+        }));
+    }
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_tag = false;
-    let mut quote = None;
-    while let Some(c) = chars.next() {
-        if !in_tag {
-            out.push(c);
-            in_tag = c == '<' && chars.peek().is_some_and(char::is_ascii_alphabetic);
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map_or(rest.len(), |end| end + "-->".len());
+            keep(&rest[..end], &mut out);
+            rest = &rest[end..];
             continue;
         }
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
+        out.push('<');
+        rest = &rest[1..];
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '\u{1}') {
+            continue;
+        }
+        let name = html::tag_name(rest);
+        let mut quote = None;
+        while let Some(c) = rest.chars().next() {
+            rest = &rest[c.len_utf8()..];
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                    keep(c.encode_utf8(&mut [0; 4]), &mut out);
                 }
-                out.push(c);
-            }
-            None if c.is_ascii_whitespace() => {
-                while chars.peek().is_some_and(char::is_ascii_whitespace) {
-                    chars.next();
+                None if c.is_ascii_whitespace() => {
+                    rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    if !(rest.starts_with('>') || rest.starts_with("/>")) {
+                        out.push(' ');
+                    }
                 }
-                let mut ahead = chars.clone();
-                let closes = match ahead.next() {
-                    Some('>') => true,
-                    Some('/') => ahead.next() == Some('>'),
-                    _ => false,
-                };
-                if !closes {
-                    out.push(' ');
+                None => {
+                    out.push(c);
+                    if c == '>' {
+                        break;
+                    }
+                    quote = (c == '"' || c == '\'').then_some(c);
                 }
-            }
-            None => {
-                if c == '"' || c == '\'' {
-                    quote = Some(c);
-                } else if c == '>' {
-                    in_tag = false;
-                }
-                out.push(c);
             }
         }
+        if html::VERBATIM.contains(&name.as_str()) {
+            let end = rest
+                .match_indices("</")
+                .find(|(at, _)| html::tag_name(&rest[at + 2..]) == name)
+                .map_or(rest.len(), |(at, _)| at);
+            keep(&rest[..end], &mut out);
+            rest = &rest[end..];
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -1580,13 +1720,15 @@ fn format_tokens(body: &str, keep_breaks: bool) -> Option<String> {
 
 /// `askama-analyzer fmt`: formats the templates at `paths` in place or, with `check`, lists
 /// those that are not formatted. A directory means every file under a `templates` directory
-/// in it. Templates use askama's default delimiters. Lines are kept to `max_width`, and HTML
-/// templates are indented as their `.editorconfig` says, unless `indent_html` is false.
+/// in it. Templates use askama's default delimiters. Tags are kept to `max_width`, and HTML
+/// templates are indented as their `.editorconfig` says and their lines broken past
+/// `max_line_width`, unless `indent_html` is false.
 pub fn run(
     check: bool,
     annotate: bool,
     paths: &[PathBuf],
     max_width: usize,
+    max_line_width: usize,
     indent_html: bool,
 ) -> anyhow::Result<ExitCode> {
     let disk = crate::vfs::Vfs::default().snapshot();
@@ -1616,7 +1758,7 @@ pub fn run(
             }
         };
         let path = std::path::absolute(file).unwrap_or_else(|_| file.clone());
-        let options = options_for(&path, max_width, indent_html);
+        let options = options_for(&path, max_width, max_line_width, indent_html);
         match format_in(&source, &path, &disk, &syntax, &options) {
             Ok(formatted) if formatted == source => {}
             Ok(formatted) if check => {
@@ -1739,6 +1881,18 @@ mod tests {
             source,
             &Options {
                 html_indent: Some("  ".to_owned()),
+                ..Options::default()
+            },
+        )
+    }
+
+    /// As `html`, with lines broken between elements past `width`.
+    fn html_at(width: usize, source: &str) -> String {
+        formatted_with(
+            source,
+            &Options {
+                html_indent: Some("  ".to_owned()),
+                max_line_width: width,
                 ..Options::default()
             },
         )
@@ -1905,6 +2059,7 @@ mod tests {
         assert_eq!(formatted(&format!("    {line}")), expected);
         let options = Options {
             html_indent: Some("    ".to_owned()),
+            max_line_width: usize::MAX,
             ..Options::default()
         };
         assert_eq!(
@@ -1933,11 +2088,11 @@ mod tests {
         let source = format!(
             "<p>{words}{{{{ self.size(j.bytes_per_sec) }}}}/s {{% match j.requests %}}{{% when Some with (n) %}}{{{{ n }}}}{{% when None %}}{{% endmatch %}}</p>"
         );
-        assert_eq!(html(&source), source);
+        assert_eq!(html_at(usize::MAX, &source), source);
         let source = format!(
             "<p>{words}<a class=\"text-ink\" href=\"/jobs/{{{{ j.id }}}}\">job</a> <span data-since=\"{{{{ j.since }}}}\">x</span></p>"
         );
-        assert_eq!(html(&source), source);
+        assert_eq!(html_at(usize::MAX, &source), source);
         let long = format!("kit::Button::quiet(\"{}\").class(\"a\")", "x".repeat(90));
         let source = format!("<div>\n<a title=\"{{{{ {long} }}}}\">x</a>\n</div>");
         let out = html(&source);
@@ -1972,7 +2127,237 @@ mod tests {
         let words = "word ".repeat(20);
         let long =
             format!("<div>\n  <strong class=\"{class}\" title=\"t\">{words}</strong>\n</div>");
-        assert_eq!(html(&long), long);
+        assert_eq!(html_at(usize::MAX, &long), long);
+    }
+
+    #[test]
+    fn a_line_past_the_line_width_breaks_between_blocks_and_items() {
+        assert_eq!(
+            html_at(30, "<ul><li>one</li><li><b>two</b></li></ul>"),
+            "<ul>\n  <li>one</li>\n  <li><b>two</b></li>\n</ul>"
+        );
+        assert_eq!(
+            html_at(
+                60,
+                "<li><div class=\"flex gap-2\">{{ a }}<span>{{ b }} files</span>{% if !mine %}<form{{ c }}>{{ d }}</form>{% endif %}</div></li>"
+            ),
+            "<li>\n  <div class=\"flex gap-2\">\n    {{ a }}\n    <span>{{ b }} files</span>\n    {% if !mine %}<form{{ c }}>{{ d }}</form>{% endif %}\n  </div>\n</li>"
+        );
+        // A line that fits stays as it is.
+        let short = "<ul><li>one</li><li>two</li></ul>";
+        assert_eq!(html_at(33, short), short);
+    }
+
+    /// A line break in any of these places would render as a space, or might.
+    #[test]
+    fn a_line_break_goes_nowhere_it_would_render() {
+        for source in [
+            // Inline elements, expressions and words that touch.
+            "<b>aaaaaaaaaaaa</b><i>bbbbbbbbbbbb</i>",
+            "{{ aaaaaaaaaaaaaaa }}{{ bbbbbbbbbbbbbbb }}",
+            "{{ aaaaaaaaaaaaaaa }}<b>bbbbbbbbbbb</b>.",
+            // The block is there on one path only.
+            "<b>aaaaaaaaaa</b>{% if x %}{% endif %}<b>bbbb</b>",
+            // Displays that vary, are not known, or undo a block's.
+            "<b>a</b><span class=\"md:block\">aaaaa</span><b>b</b>",
+            "<b>a</b><span class=\"{{ class }}\">aaaaaa</span><b>b</b>",
+            "<b>a</b><div class=\"inline\">aaaaaaaaaa</div><b>b</b>",
+            // Whitespace that is kept.
+            "<pre>aaaaaaaa <b>bbbbbbbb</b> cccccccccccc</pre>",
+            "<p class=\"whitespace-pre\">aaaaaaa bbbbbbb cccc</p>",
+            "<p style=\"white-space: pre\">aaaaaaa bbbbbbb cc</p>",
+            "{% filter upper %}<p>aaaaaaaaa</p><p>b</p>{% endfilter %}",
+            "{% raw %}<p>aaaaaaaaaaaaa</p><p>bbbbb</p>{% endraw %}",
+            "<p class=\"whitespace-{{ mode }}\">aaaaaaa bbbbbbb</p>",
+            "<p class=\"whitespace-{% if x %}pre{% endif %}\">aaaaaaa bbbbbbb</p>",
+            // Where a line break renders as nothing, and the space it replaces as one.
+            "<b>aaaaaaaaaaaaaaa</b><wbr> <b>bbbbbbbbbbbb</b>",
+            "<b>aaaaaaaaaaaaaaaaaaaa&#8203; bbbbbbbbbbb</b>",
+            "<b>全部全部全部全部 全部全部全部全部全部全部全部</b>",
+            // An element with nothing in it, which `:empty` matches.
+            "<div id=\"toasts\" class=\"empty:hidden p-4\"></div>",
+            "<div id=\"toasts\" class=\"rows and more\">{# none #}</div>",
+            "<div class=\"empty:hidden p-4\">{% if x %}y{% endif %}</div>",
+            "<div class=\"empty:hidden p-4\">{{ message }}</div>",
+        ] {
+            assert_eq!(html_at(30, source), source);
+        }
+        // A container whose display varies is not one, so only its own edges break.
+        assert_eq!(
+            html_at(
+                40,
+                "<div class=\"flex md:block\"><b>aaaaaaa</b><b>bbbbbbb</b></div>"
+            ),
+            "<div class=\"flex md:block\">\n  <b>aaaaaaa</b><b>bbbbbbb</b>\n</div>"
+        );
+    }
+
+    /// Each has an element between two that touch across it, on some path or some screen.
+    #[test]
+    fn a_line_break_goes_beside_a_block_only_where_it_is_surely_one() {
+        for source in [
+            // Elements that are or may be hidden, or are out of the flow: their neighbours touch.
+            "<b>aaaaaaaaaa</b><div class=\"hidden\">xxx</div><b>b</b>",
+            "<b>aaaaaaaa</b><span class=\"hidden md:block\">x</span><b>b</b>",
+            "<b>aaaaaaaa</b><div class=\"{% if x %}hidden{% endif %}\">x</div><b>b</b>",
+            "<b>aaaaaaaaaa</b><div hidden>xxxxxxxx</div><b>bb</b>",
+            "<b>aaaaaaaaaa</b><dialog>xxxxxxxx</dialog><b>bbb</b>",
+            "<b>aaaaaaaaaa</b><link href=\"a.css\"><b>bbbbbbbb</b>",
+            "<b>aaaaaaaaaa</b><div class=\"absolute\">xx</div><b>b</b>",
+            "<b>aaaaaaaa</b><span class=\"float-right block\">x</span><b>b</b>",
+            // Displays under an `if`, or split by one.
+            "<b>a</b><b class=\"{% if x %}block{% endif %}\">aaaa</b><b>b</b>",
+            "<b>a</b><b {% if x %}class=\"block\"{% endif %}>aaaa</b><b>b</b>",
+            "<b>a</b><b class=\"{% if x %}inline-{% endif %}block block\">a</b><b>b</b>",
+            // Displays an expression may set.
+            "<b>aaaaaaaaaa</b><div style=\"{{ s }}\">xxxxxxxx</div><b>b</b>",
+            "<b>aaaaaaaaaa</b><{{ tag }}>xxxxxxxxxx</{{ tag }}><b>bb</b>",
+        ] {
+            let out = html_at(30, source);
+            assert!(
+                !out.contains("</b>\n") && !out.contains("\n<b"),
+                "{source} breaks beside the element: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_break_goes_between_items_only_where_every_path_has_items() {
+        for (source, expected) in [
+            // A flex box on one path only.
+            (
+                "<div class=\"{% if x %}flex{% endif %}\"><b>aaaa</b><b>bbbb</b></div>",
+                "<div class=\"{% if x %}flex{% endif %}\">\n  <b>aaaa</b><b>bbbb</b>\n</div>",
+            ),
+            (
+                "<div {% if x %}class=\"flex\"{% else %}class=\"block\"{% endif %}><b>a</b><b>b</b></div>",
+                "<div {% if x %}class=\"flex\"{% else %}class=\"block\"{% endif %}>\n  <b>a</b><b>b</b>\n</div>",
+            ),
+            // Children that have no box, or none while hidden.
+            (
+                "<div class=\"flex\">foooooooo<wbr>barrrrrrr</div>",
+                "<div class=\"flex\">\n  foooooooo<wbr>barrrrrrr\n</div>",
+            ),
+            (
+                "<div class=\"flex\">foooo<input type=\"hidden\">bar</div>",
+                "<div class=\"flex\">\n  foooo<input type=\"hidden\">bar\n</div>",
+            ),
+            // The contents of `<details>` are in a block of their own.
+            (
+                "<details class=\"grid\"><b>aaaa</b><b>bbbb</b></details>",
+                "<details class=\"grid\">\n  <b>aaaa</b><b>bbbb</b>\n</details>",
+            ),
+            // A call's body renders where the macro puts it.
+            (
+                "{% macro m() %}<p>{{ caller() }}</p>{% endmacro %}\n<div class=\"flex\">{% call m() %}<b>aaaaa</b><b>bbbbb</b>{% endcall %}</div>",
+                "{% macro m() %}\n  <p>{{ caller() }}</p>\n{% endmacro %}\n<div class=\"flex\">\n  {% call m() %}<b>aaaaa</b><b>bbbbb</b>{% endcall %}\n</div>",
+            ),
+            // A loop left early ends with whatever came before.
+            (
+                "<div>x</div>{% for i in y %}<b>a</b>{% if x %}{% break %}{% endif %}<p>d</p>{% endfor %}<b>c</b>",
+                "<div>x</div>\n{% for i in y %}<b>a</b>{% if x %}{% break %}\n  {% endif %}\n  <p>d</p>\n{% endfor %}<b>c</b>",
+            ),
+        ] {
+            assert_eq!(html_at(30, source), expected);
+        }
+        // Rows of a table take no text, hidden or not.
+        assert_eq!(
+            html_at(
+                30,
+                "<table><tr class=\"hidden\"><td>a</td></tr><tr><td>b</td></tr></table>"
+            ),
+            "<table>\n  <tr class=\"hidden\">\n    <td>a</td>\n  </tr>\n  <tr><td>b</td></tr>\n</table>"
+        );
+    }
+
+    #[test]
+    fn a_tag_named_by_an_expression_keeps_its_attributes_values() {
+        let source =
+            "<{{ tag }} class=\"btn\" title=\"hello big wide world of tooltips\">x</{{ tag }}>";
+        assert_eq!(html_at(30, source), source);
+    }
+
+    #[test]
+    fn a_block_its_parent_renders_where_a_class_keeps_whitespace_is_not_broken() {
+        let base = "<div class=\"whitespace-pre\">{% block b %}{% endblock %}</div>\n<p>{% block c %}{% endblock %}</p>\n";
+        let files = Memory(HashMap::from([(
+            PathBuf::from("/crate/templates/base.html"),
+            base.to_owned(),
+        )]));
+        let options = Options {
+            html_indent: Some("  ".to_owned()),
+            max_line_width: 30,
+            ..Options::default()
+        };
+        let child = |name: &str| {
+            format!(
+                "{{% extends \"base.html\" %}}\n{{% block {name} %}}<div>aaaaaaaaaaaaa</div><div>bbbbbbbb</div>{{% endblock %}}\n"
+            )
+        };
+        let path = Path::new("/crate/templates/page.html");
+        let formatted =
+            |source: &str| format_in(source, path, &files, &Syntax::default(), &options);
+        assert_eq!(formatted(&child("b")), Ok(child("b")));
+        assert_ne!(formatted(&child("c")), Ok(child("c")));
+    }
+
+    #[test]
+    fn a_long_paragraph_is_wrapped_in_one_pass() {
+        let source = format!("<p>{}</p>", "word ".repeat(10_000).trim_end());
+        let start = std::time::Instant::now();
+        let out = html_at(80, &source);
+        assert!(
+            out.lines().all(|line| line.len() <= 80),
+            "a line is too long"
+        );
+        assert!(out.lines().count() > 600);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "wrapping took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_run_of_words_breaks_at_the_last_space_that_fits() {
+        assert_eq!(
+            html_at(20, "<p>one two <b>three</b> four five six</p>"),
+            "<p>\n  one two\n  <b>three</b> four\n  five six\n</p>"
+        );
+    }
+
+    #[test]
+    fn where_a_line_breaks_does_not_depend_on_how_its_tags_were_broken() {
+        let flat = "<div><p>{{ f(aaaaaaaaaaaa, bbbbbbbbbbbb) }}</p><p>c</p></div>";
+        let broken =
+            "<div><p>{{\n  f(\n    aaaaaaaaaaaa,\n    bbbbbbbbbbbb,\n  )\n}}</p><p>c</p></div>";
+        let expected = "<div>\n  <p>{{ f(aaaaaaaaaaaa, bbbbbbbbbbbb) }}</p>\n  <p>c</p>\n</div>";
+        assert_eq!(html_at(50, flat), expected);
+        assert_eq!(html_at(50, broken), expected);
+    }
+
+    #[test]
+    fn only_line_breaks_may_be_added() {
+        assert!(only_adds_line_breaks("a b<p>", "a\n  b\n<p>"));
+        assert!(!only_adds_line_breaks("ab", "a b"));
+        assert!(!only_adds_line_breaks("a b", "ab"));
+        assert!(!only_adds_line_breaks("a b", "a  b"));
+        assert!(!only_adds_line_breaks("a", "b"));
+        assert!(!only_adds_line_breaks("a", "a b"));
+        // Whitespace inside a value, a comment or a script is not between words.
+        let marks = |source: &str| skeleton(source, &Syntax::default());
+        for (before, after) in [
+            ("<p title=\"a b\">", "<p title=\"a\nb\">"),
+            ("<{{ t }} title=\"a b\">", "<{{ t }} title=\"a\nb\">"),
+            ("<!-- a b -->", "<!-- a\nb -->"),
+            ("<pre>a b</pre>", "<pre>a\nb</pre>"),
+        ] {
+            assert!(!only_adds_line_breaks(&marks(before), &marks(after)));
+        }
+        assert!(only_adds_line_breaks(
+            &marks("<script>a<b</script><p>a b</p>"),
+            &marks("<script>a<b</script>\n<p>\na\nb</p>")
+        ));
     }
 
     #[test]
@@ -2377,16 +2762,23 @@ text
         fs::write(&page, "<div>\n<p>x</p>\n</div>\n").expect("the template is written");
 
         // The editor's path.
-        let options = options_for(&page, 100, true);
+        let options = options_for(&page, 100, 160, true);
         assert_eq!(options.html_indent.as_deref(), Some("    "));
         assert_eq!(
-            options_for(&templates.join("a.txt"), 100, true).html_indent,
+            options_for(&templates.join("a.txt"), 100, 160, true).html_indent,
             None
         );
-        assert_eq!(options_for(&page, 100, false).html_indent, None);
+        assert_eq!(options_for(&page, 100, 160, false).html_indent, None);
         // And `fmt`'s.
-        let code = run(false, false, std::slice::from_ref(&directory), 100, true)
-            .expect("the templates format");
+        let code = run(
+            false,
+            false,
+            std::slice::from_ref(&directory),
+            100,
+            160,
+            true,
+        )
+        .expect("the templates format");
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(
             fs::read_to_string(&page).expect("the template is read"),
