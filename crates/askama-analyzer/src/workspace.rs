@@ -417,10 +417,16 @@ impl Workspace {
         }
     }
 
-    /// Whether any open file is a template this workspace's items read, which is when its
-    /// rust-analyzer is wanted.
-    pub fn wants_rust<'a>(&self, mut open: impl Iterator<Item = &'a Path>) -> bool {
-        open.any(|path| self.analysis.owns(path))
+    /// Whether rust-analyzer should run for one of `paths` and does not: it was never needed, or
+    /// it stopped while idle.
+    pub fn wants_start<'a>(
+        &self,
+        config: &Config,
+        mut paths: impl Iterator<Item = &'a Path>,
+    ) -> bool {
+        matches!(self.rust, Rust::Idle)
+            && config.path.is_some()
+            && paths.any(|path| self.analysis.owns(path))
     }
 
     pub fn encoding(&self) -> Encoding {

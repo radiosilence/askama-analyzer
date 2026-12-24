@@ -5,10 +5,13 @@
 //! it skipped. Run them with
 //! `ASKAMA_ANALYZER_RUST_ANALYZER="$(rustup which rust-analyzer)" cargo test -p askama-analyzer --test rust_analyzer`.
 
+use std::iter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use askama_analyzer::check;
 use askama_analyzer::features::{self, Query};
+use askama_analyzer::ra::{Config, IDLE};
 use askama_analyzer::text::{Encoding, Lines};
 use askama_analyzer::workspace::Workspace;
 use lsp_types::{
@@ -408,5 +411,44 @@ async fn renaming_a_segment_of_a_called_path_renames_that_item() {
     assert!(
         replaced.contains(&(shop, "primary".to_owned())),
         "the call is not renamed in shop.html: {replaced:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rust_analyzer_stopped_while_idle_is_wanted_again_and_answers_once_restarted() {
+    let Some(rust_analyzer) = rust_analyzer() else {
+        return;
+    };
+    let config = Config {
+        path: Some(rust_analyzer.clone()),
+        ..Config::default()
+    };
+    let template = fixture().join("templates/shop.html");
+    let mut workspaces = vec![shop(rust_analyzer).await];
+    assert!(
+        !workspaces[0].wants_start(&config, iter::once(template.as_path())),
+        "a running rust-analyzer is started twice"
+    );
+
+    workspaces[0].stop_if_idle(tokio::time::Instant::now() + IDLE);
+    assert_eq!(hover_at(&mut workspaces, "kit::", 1).await, None);
+    assert!(
+        workspaces[0].wants_start(&config, iter::once(template.as_path())),
+        "a request about a template does not wake rust-analyzer"
+    );
+
+    let failure = workspaces[0].start(&config, &Arc::default()).await;
+    assert_eq!(failure, None);
+    workspaces[0].sync();
+    let mut shown = None;
+    for _ in 0..20 {
+        shown = hover_at(&mut workspaces, "kit::", 1).await;
+        if shown.is_some() {
+            break;
+        }
+    }
+    assert!(
+        shown.is_some_and(|shown| shown.contains("A button in the shop's style")),
+        "hover does not answer after the restart"
     );
 }
