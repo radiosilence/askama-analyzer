@@ -1,0 +1,1 @@
+- **A crate that depends on askamastar alone has its templates analysed.** Only crates that name askama were looked at, so in one whose templates are all `#[view]`s, as `sdo new` writes, `check` passed without reading any and the editor had nothing to say.
