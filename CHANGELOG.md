@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0
+
+### Changed
+
+- **The formatter breaks long lines of HTML between elements.** A line past `--max-line-width` or `format.maxLineWidth` (160) is broken beside block elements, between the children of flex and grid boxes and at existing spaces, where the line break does not render; before, only the tags on it were broken. Templates with longer lines need formatting again. `--no-indent-html` and `format.indentHtml: false` turn it off with the indentation.
+
+### Fixed
+
+- **Hover, completion and definitions work again after ten idle minutes.** The server stops its rust-analyzer when nothing has been asked of it for ten minutes, and only a change to a document started it again, so requests in a template came back empty until the file was edited or reopened. A request about a template now starts it, and the errors already shown stay while it loads.
+
+### Internal
+
+- **Git hooks shared from repo-tools.** `hk.pkl` replaces `lefthook.yml` and amends the hooks every Rust repository uses, so a fix to them reaches this one without a pull request. Commits now set unstaged changes aside while formatting, and check staged workflows and scripts with actionlint and shellcheck. Run `mise run setup:hooks` to install them.
+
 ## 0.8.0
 
 ### Added
