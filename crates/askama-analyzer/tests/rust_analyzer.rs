@@ -249,6 +249,10 @@ async fn completing_after_a_dot_offers_the_fields_and_methods_of_the_loop_variab
         labels.iter().any(|label| label.starts_with("price(")),
         "the method `price` is not offered: {labels:?}"
     );
+    assert!(
+        !labels.iter().any(|label| label.starts_with(['&', '*'])),
+        "a reference that would be inserted without its `&` is offered: {labels:?}"
+    );
 }
 
 #[tokio::test]
