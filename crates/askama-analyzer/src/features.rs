@@ -572,7 +572,9 @@ async fn rust_completion(
         };
         incomplete |= more;
         items.extend(found.into_iter().filter(|item| {
-            !item.label.starts_with("__askama")
+            // `&name` is `name` with a separate edit for the `&`, which `ask_completion` drops.
+            !item.label.starts_with(['&', '*'])
+                && !item.label.starts_with("__askama")
                 && (!locals_only || item.kind == Some(lsp_types::CompletionItemKind::VARIABLE))
         }));
     }
