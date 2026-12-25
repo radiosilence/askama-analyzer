@@ -1,0 +1,1 @@
+- **Completion no longer lists a name twice, as `&title` above `title`.** Both inserted `title`, because the edit that adds the `&` belongs to the generated Rust.
