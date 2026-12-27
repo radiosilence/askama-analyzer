@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.2
+
+### Fixed
+
+- **Completion no longer lists a name twice, as `&title` above `title`.** Both inserted `title`, because the edit that adds the `&` belongs to the generated Rust.
+
+### Internal
+
+- **Renovate alone updates dependencies.** Dependabot opened the same updates beside it.
+
 ## 0.9.1
 
 ### Fixed
