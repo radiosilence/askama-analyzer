@@ -1,0 +1,1 @@
+- **The GitHub Action runs on Windows again.** It unpacked the release with `unzip`, which GitHub's current Windows image does not have; it now uses the `tar` that comes with Windows.

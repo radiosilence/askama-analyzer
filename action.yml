@@ -102,7 +102,8 @@ runs:
         fi
         mkdir -p "$DIR"
         case "$ASSET" in
-          *.zip) unzip -oq "$ASSET" -d "$DIR" ;;
+          # Windows' own tar reads zip archives; Git Bash's does not.
+          *.zip) "$SYSTEMROOT/System32/tar.exe" -xf "$ASSET" -C "$DIR" ;;
           *) tar -xzf "$ASSET" -C "$DIR" ;;
         esac
 
