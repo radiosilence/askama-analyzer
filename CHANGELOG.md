@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.3
+
+### Fixed
+
+- **The GitHub Action runs on Windows again.** It unpacked the release with `unzip`, which GitHub's current Windows image does not have; it now uses the `tar` that comes with Windows.
+
+### Internal
+
+- **One formatting check before a push.** The Claude Code hook that ran before a push is gone, because hk's pre-push hook checks the formatting whoever pushes.
+
 ## 0.9.2
 
 ### Fixed
